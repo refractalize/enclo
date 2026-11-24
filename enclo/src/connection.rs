@@ -429,18 +429,23 @@ impl SshServices {
         // the profile's requested forwards through its control interface.
         cmd.args(["-o", "ClearAllForwardings=yes"])
             .arg(&self.profile.target.ssh);
+        let log_target = enclo_logging::Target::from_env()?;
+        let log_path = self.runtime.dir.join("ssh.log");
+        let log = log_target.open(&log_path)?;
+        let log_location = log_target.location(&log_path);
+        cmd.stdout(log.try_clone()?).stderr(log);
         self.child = Some(cmd.spawn()?);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(status) = self.child.as_mut().unwrap().try_wait()? {
-                bail!("SSH transport startup failed: {status}");
+                bail!("SSH transport startup failed: {status}; log: {log_location}");
             }
             if self.runtime.transport_check(&self.profile).await.is_ok() {
                 break;
             }
             ensure!(
                 tokio::time::Instant::now() < deadline,
-                "SSH transport readiness timed out"
+                "SSH transport readiness timed out; log: {log_location}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -467,7 +472,7 @@ impl SshServices {
         if let Some(host) = &mut self.host {
             ensure!(
                 !host.exited()?,
-                "host secrets service exited during startup; see host-services.log"
+                "host secrets service exited during startup; inspect service diagnostics"
             );
             host.publish(&self.profile).await?;
             if let Some(file) = host.environment_file() {
@@ -646,6 +651,7 @@ pub async fn shell(
         }
     };
     eprintln!("Session {}", registration.info.id);
+    tracing::info!(connection = %path.display(), session = %registration.info.id, "session opened");
     let result = loop {
         tokio::select! {
             result = env.wait_session(id) => break result,
@@ -665,6 +671,7 @@ pub async fn shell(
         }
     };
     env.close_session(id).await?;
+    tracing::info!(connection = %path.display(), session = %registration.info.id, "session closed");
     result
 }
 

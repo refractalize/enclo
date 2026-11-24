@@ -136,6 +136,7 @@ enabled = false
     }
     fn run_at(&self, args: &[&str], cwd: &std::path::Path) -> Output {
         Command::new(env!("CARGO_BIN_EXE_enclo"))
+            .env("ENCLO_LOG_TARGET", "file")
             .current_dir(cwd)
             .env(
                 "PATH",

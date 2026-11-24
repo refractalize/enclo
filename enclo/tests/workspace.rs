@@ -33,6 +33,7 @@ impl Fixture {
     }
     fn command(&self, cwd: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_enclo"))
+            .env("ENCLO_LOG_TARGET", "file")
             .current_dir(cwd)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))

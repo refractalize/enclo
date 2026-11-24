@@ -156,6 +156,7 @@ assert a[-1]=='true'
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file");
         cmd.args(args)
             .env("FIXTURE", &self.dir)
             .env("ENCLO_CONFIG_DIR", self.dir.join("config"))
@@ -858,11 +859,11 @@ fn ssh_export_uses_persistent_trust_and_add_updates_only_its_block() {
     assert_eq!(updated, first);
     assert!(!updated.contains("HostKeyAlias enclo-abc123"));
     assert!(updated.ends_with(original));
-    let custom = f.run(&["host", "export", "dev", "--host", "enclo-work"]);
+    let custom = f.run(&["host", "export", "dev", "--ssh-alias", "enclo-work"]);
     assert!(custom.status.success());
     assert!(custom.stdout.starts_with(b"Host enclo-work\n"));
     assert!(!f
-        .run(&["host", "export", "dev", "--host", "bad\nHost *"])
+        .run(&["host", "export", "dev", "--ssh-alias", "bad\nHost *"])
         .status
         .success());
     fs::write(&target, "Host enclo-dev\n HostName user-managed.example\n").unwrap();

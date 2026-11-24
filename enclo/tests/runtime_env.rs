@@ -34,6 +34,7 @@ fn runtime_override_precedence_applies_to_services_and_sessions() {
             (None, Some(std::ffi::OsStr::new("")), &bad, false),
         ] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+            cmd.env("ENCLO_LOG_TARGET", "file");
             cmd.args([action, "list"])
                 .env("XDG_RUNTIME_DIR", xdg)
                 .env_remove("ENCLO_RUNTIME_DIR");
@@ -95,6 +96,7 @@ fn config_override_is_an_application_root_and_flag_wins() {
     ] {
         for command in ["services", "host"] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+            cmd.env("ENCLO_LOG_TARGET", "file");
             cmd.args([
                 command,
                 if command == "host" {
@@ -136,6 +138,7 @@ fn missing_session_profile_names_the_selected_configuration_path() {
         rand_core::RngCore::next_u64(&mut rand_core::OsRng)
     ));
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_enclo"))
+        .env("ENCLO_LOG_TARGET", "file")
         .arg("--config-dir")
         .arg(&root)
         .args(["session", "work", "--", "true"])
@@ -145,4 +148,32 @@ fn missing_session_profile_names_the_selected_configuration_path() {
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains(root.join("connections/work.toml").to_str().unwrap()));
     assert!(error.contains("ENCLO_CONFIG_DIR"));
+}
+
+#[test]
+fn logging_override_is_validated_without_polluting_command_output() {
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "enclo-logging-env-{}-{:x}", std::process::id(), rand_core::OsRng.next_u64()
+    )));
+    let output = Command::new(env!("CARGO_BIN_EXE_enclo"))
+        .args(["services", "list"])
+        .env("ENCLO_RUNTIME_DIR", &fixture.0)
+        .env("ENCLO_LOG_TARGET", "file")
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value, serde_json::json!([]));
+    let output = Command::new(env!("CARGO_BIN_EXE_enclo"))
+        .args(["services", "list"])
+        .env("ENCLO_RUNTIME_DIR", &fixture.0)
+        .env("ENCLO_LOG_TARGET", "invalid")
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ENCLO_LOG_TARGET must be journal or file"));
+    assert!(!fixture.0.exists());
+    // Help is usable even when logging is misconfigured or unavailable.
+    assert!(Command::new(env!("CARGO_BIN_EXE_enclo"))
+        .arg("--help").env("ENCLO_LOG_TARGET", "invalid")
+        .output().unwrap().status.success());
 }

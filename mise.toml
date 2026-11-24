@@ -7,6 +7,7 @@ run = "bash scripts/build.sh"
 [tasks.test]
 description = "Run workspace tests"
 run = "cargo test --workspace"
+env.ENCLO_LOG_TARGET = "file"
 
 [tasks.check]
 description = "Check the Rust workspace"

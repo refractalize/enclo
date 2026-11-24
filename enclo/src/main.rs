@@ -17,7 +17,6 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
 
 use config::Config;
 use context::Context;
@@ -43,13 +42,13 @@ struct Cli {
 #[derive(Args, Default)]
 struct TargetArgs {
     /// Select the workspace found in this directory or its parents (no default fallback)
-    #[arg(short = 'd', long, global = true, conflicts_with_all = ["container", "config"])]
+    #[arg(short = 'd', long, global = true, conflicts_with_all = ["host", "config"])]
     directory: Option<PathBuf>,
     /// Select a standalone central profile, bypassing workspace discovery
-    #[arg(short = 'C', long, global = true, conflicts_with_all = ["directory", "config"])]
-    container: Option<String>,
+    #[arg(short = 'C', long, alias = "container", global = true, conflicts_with_all = ["directory", "config"])]
+    host: Option<String>,
     /// Select an explicit config file, bypassing workspace discovery
-    #[arg(short = 'c', long, global = true, conflicts_with_all = ["directory", "container"])]
+    #[arg(short = 'c', long, global = true, conflicts_with_all = ["directory", "host"])]
     config: Option<PathBuf>,
 }
 impl TargetArgs {
@@ -57,16 +56,16 @@ impl TargetArgs {
         // Clap checks conflicts at each command level; also validate global values
         // after propagation so selectors on opposite sides of a subcommand conflict.
         let count = usize::from(self.directory.is_some())
-            + usize::from(self.container.is_some())
+            + usize::from(self.host.is_some())
             + usize::from(self.config.is_some());
         anyhow::ensure!(
             count <= 1,
-            "--directory, --container and --config are mutually exclusive"
+            "--directory, --host and --config are mutually exclusive"
         );
         Ok(())
     }
     fn is_explicit(&self) -> bool {
-        self.directory.is_some() || self.container.is_some() || self.config.is_some()
+        self.directory.is_some() || self.host.is_some() || self.config.is_some()
     }
 }
 
@@ -216,7 +215,7 @@ enum HostAction {
     /// Initialize a container instance; --rerun explicitly reapplies the script
     Init { name: String, #[arg(long)] rerun: bool },
     /// Export SSH settings, or add/update a managed entry in ~/.ssh/config
-    Export { name: String, #[arg(long)] host: Option<String>, #[arg(long)] add: bool },
+    Export { name: String, #[arg(long)] ssh_alias: Option<String>, #[arg(long)] add: bool },
     /// Initialize a managed home; --rerun explicitly reapplies the configured script
     HomeInit { name: String, #[arg(long)] rerun: bool },
     Start(ConnectionName),
@@ -289,13 +288,8 @@ struct LoadedTarget {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("enclo=info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    enclo_logging::init("enclo", "enclo=info")?;
     cli.target.validate()?;
     let mut config_root = enclo::profiles::config_dir(cli.config_dir.as_deref());
     if config_root.is_relative() {
@@ -306,9 +300,9 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Host { action, runtime_dir } => {
             anyhow::ensure!(!cli.target.is_explicit(), "host commands take a name; use top-level run for legacy configs");
-            if let HostAction::Export { name, host, add } = &action {
+            if let HostAction::Export { name, ssh_alias, add } = &action {
                 let machine = enclo::local_container::LocalContainer::new(name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref())?;
-                let text = machine.export_ssh(host.as_deref(), *add).await?;
+                let text = machine.export_ssh(ssh_alias.as_deref(), *add).await?;
                 if !add { print!("{text}"); }
                 return Ok(());
             }
@@ -480,8 +474,8 @@ async fn main() -> Result<()> {
         }
         Command::Untrust => {
             anyhow::ensure!(
-                cli.target.container.is_none() && cli.target.config.is_none(),
-                "untrust only accepts --directory, not --container or --config"
+                cli.target.host.is_none() && cli.target.config.is_none(),
+                "untrust only accepts --directory, not --host or --config"
             );
             workspace::untrust(&cli.target.directory.unwrap_or(std::env::current_dir()?))
         }
@@ -604,13 +598,13 @@ struct Selection {
 }
 
 fn select_target(target: &TargetArgs) -> Result<Selection> {
-    if let Some(name) = &target.container {
+    if let Some(name) = &target.host {
         anyhow::ensure!(
             !name.is_empty()
                 && name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-            "--container must be a central profile name (letters, numbers, - and _)"
+            "--host must be a central profile name (letters, numbers, - and _)"
         );
         return Ok(Selection {
             path: config_dir().join("hosts").join(format!("{name}.toml")),
@@ -880,8 +874,11 @@ mod cli_tests {
     #[test]
     fn selectors_work_before_after_and_with_nested_commands() {
         for args in [
-            vec!["enclo", "-C", "default", "enter"],
+            vec!["enclo", "--host", "default", "enter"],
             vec!["enclo", "enter", "--container", "default"],
+            vec!["enclo", "-C", "default", "enter"],
+            vec!["enclo", "enter", "--host", "default"],
+            vec!["enclo", "home", "init", "--host", "default"],
             vec!["enclo", "home", "-C", "default", "init", "--rerun"],
             vec!["enclo", "home", "init", "--rerun", "-C", "default"],
         ] {
@@ -889,7 +886,7 @@ mod cli_tests {
                 Cli::try_parse_from(args)
                     .unwrap()
                     .target
-                    .container
+                    .host
                     .as_deref(),
                 Some("default")
             );
@@ -913,6 +910,9 @@ mod cli_tests {
     #[test]
     fn selectors_conflict_even_across_nested_command_levels() {
         for args in [
+            vec!["enclo", "--host", "default", "home", "init", "-c", "file.toml"],
+            vec!["enclo", "enter", "--host", "default", "-d", "."],
+            vec!["enclo", "--container", "default", "home", "init", "-c", "file.toml"],
             vec!["enclo", "enter", "-d", ".", "-C", "default"],
             vec!["enclo", "-C", "default", "home", "init", "-c", "file.toml"],
             vec!["enclo", "-d", ".", "enter", "-c", "file.toml"],
@@ -920,6 +920,17 @@ mod cli_tests {
             let parsed = Cli::try_parse_from(args);
             assert!(parsed.is_err() || parsed.unwrap().target.validate().is_err());
         }
+    }
+
+    #[test]
+    fn export_ssh_alias_is_separate_from_profile_selector() {
+        let cli = Cli::try_parse_from([
+            "enclo", "host", "export", "dev", "--ssh-alias", "enclo-work",
+        ]).unwrap();
+        assert!(cli.target.host.is_none());
+        assert!(matches!(cli.command,
+            Command::Host { action: HostAction::Export { ssh_alias: Some(alias), .. }, .. }
+                if alias == "enclo-work"));
     }
 
     #[test]
@@ -944,6 +955,6 @@ mod cli_tests {
             Command::Exec { cmd, .. } => assert_eq!(cmd, ["echo", "-C", "default"]),
             _ => panic!("expected exec"),
         }
-        assert!(cli.target.container.is_none());
+        assert!(cli.target.host.is_none());
     }
 }

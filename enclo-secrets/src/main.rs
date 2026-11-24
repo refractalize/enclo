@@ -147,14 +147,8 @@ impl Drop for ConnectionGuard {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("enclo_secrets=info".parse()?)
-        )
-        .init();
-
     let cli = Cli::parse();
+    enclo_logging::init("secrets", "enclo_secrets=info")?;
 
     match cli.command {
         Command::Check { config, listen } => {

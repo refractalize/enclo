@@ -134,7 +134,7 @@ enabled = false
             ),
         )
         .unwrap();
-        Command::new(self.0.join("bin/enclo"))
+        Command::new(self.0.join("bin/enclo")).env("ENCLO_LOG_TARGET", "file")
             .args(["run", "--config"])
             .arg(self.0.join("container.toml"))
             .env(

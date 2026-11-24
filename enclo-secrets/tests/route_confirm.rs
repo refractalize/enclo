@@ -89,6 +89,7 @@ deny=["BLOCKED"]
     let prompt_log = root.path().join("prompt.log");
     let mut child = Process(
         Command::new(env!("CARGO_BIN_EXE_enclo-secrets"))
+            .env("ENCLO_LOG_TARGET", "file")
             .args(["serve", "--config"])
             .arg(&config)
             .env("PATH", &bin)

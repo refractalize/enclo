@@ -409,7 +409,7 @@ future work.
 Host runtime files live under `connections/work/`:
 
 ```text
-host-services.log         # owner-only diagnostic log
+host-services.log         # owner-only diagnostics in file logging mode
 hs-<generation>/          # owner-only; removed when that generation stops
     config.toml           # loaded policy snapshot with resolved TLS paths
     sock                  # filtered secrets socket, when enabled
@@ -523,10 +523,47 @@ cargo build -p enclo --offline
 ./target/debug/enclo services run --profile /path/to/connection.toml
 ```
 
+### Logging
+
+Linux defaults to journald, without requiring an Enclo systemd unit. Enclo and
+its host-side secrets server write diagnostics with the common identifier
+`enclo`. Background supervisor output, SSH service transport diagnostics, and
+D-Bus proxy output also go to the journal:
+
+```sh
+journalctl _UID="$(id -u)" -t enclo -f
+```
+
+Use `ENCLO_LOG_TARGET=file` for tests or environments without journald. The only
+accepted values are `journal` and `file`; there is no logging CLI option. Other
+platforms default to file mode. An explicitly selected journal must be available;
+startup reports an error with the file-mode override if it cannot connect.
+`RUST_LOG` continues to control Rust diagnostic verbosity.
+
+```sh
+ENCLO_LOG_TARGET=file enclo services start work
+# Or configure the environment for the whole development shell:
+export ENCLO_LOG_TARGET=file
+```
+
+File mode preserves foreground diagnostics on stderr. Detached supervisors append
+to `connections/NAME/supervisor.log`; host secrets services append to
+`connections/NAME/host-services.log`; SSH service transports append to
+`connections/NAME/ssh.log`. Desktop helpers append to their `dbus.log`. These
+files are created with mode 0600 and are not truncated on restart. File rotation
+is not provided; journal retention is managed by journald.
+
+The selection is inherited by background processes and credential providers.
+Restart services to change an existing supervisor's destination. Session commands
+use their own environment. Command results, JSON output, interactive shell output,
+and credential-provider stdout remain separate from diagnostic logging. Container
+journals are not forwarded by this setting. The workspace test task and local
+machine smoke test explicitly select file mode.
+
 `services run` runs the supervisor in the foreground. `services start` launches
-that same supervisor in a new background session, redirects its output to
-`$ENCLO_RUNTIME_DIR/connections/NAME/supervisor.log` (mode 0600), and waits for a
-private startup acknowledgement before returning status JSON. Readiness includes
+that same supervisor in a new background session and waits for a private startup
+acknowledgement before returning status JSON. Diagnostics go to the journal by
+default on Linux; see logging below. Readiness includes
 machine provisioning, configured services and all SSH forwards. A stale ready
 file cannot make startup succeed. Duplicate starts fail without replacing the
 existing supervisor; use `services status` or `services reload` instead.
@@ -985,7 +1022,7 @@ Persistent machine state now additionally contains:
 ```text
 $ENCLO_STATE_DIR/containers/<config-root-hash>/NAME/desktop/
     services.lock       # exclusive ownership across connection/runtime roots
-    dbus.log            # proxy diagnostics
+    dbus.log            # proxy diagnostics in file logging mode
     sockets/            # only this directory is mounted into the machine
         wayland         # /run/enclo-desktop/wayland
         bus             # /run/enclo-desktop/bus
@@ -1018,7 +1055,7 @@ validate real GPU workloads or rendering against a desktop compositor.
 
 ```sh
 enclo host export dev                     # print Host enclo-dev
-enclo host export dev --host enclo-work   # choose another alias
+enclo host export dev --ssh-alias enclo-work   # choose another alias
 enclo host export dev --add               # add/update ~/.ssh/config
 ```
 
@@ -1032,7 +1069,7 @@ stanza is printed, suitable for redirection into an included config file.
 and updating that machine/alias block on repeated calls. The specific stanza is
 placed before existing defaults because OpenSSH uses the first matching values.
 An explicit unmanaged alias or another machine's block is never overwritten:
-choose another `--host`. Config symlinks are retained and their regular-file target
+choose another `--ssh-alias`. Config symlinks are retained and their regular-file target
 is updated atomically. The resulting config has mode 0600. Incomplete managed
 markers are reported for repair rather than guessing which text to replace.
 

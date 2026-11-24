@@ -136,12 +136,8 @@ impl Desktop {
                 "desktop D-Bus requires a local Unix bus address"
             );
             let path = sockets.join("bus");
-            let log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(service.plan.directory.join("dbus.log"))?;
+            let log = enclo_logging::Target::from_env()?
+                .open(&service.plan.directory.join("dbus.log"))?;
             let mut cmd = Command::new("xdg-dbus-proxy");
             cmd.arg(address)
                 .arg(&path)
@@ -177,7 +173,7 @@ impl Desktop {
             loop {
                 ensure!(
                     !service.exited()?,
-                    "desktop D-Bus proxy exited; inspect dbus.log"
+                    "desktop D-Bus proxy exited; inspect desktop diagnostics"
                 );
                 if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
                     break;

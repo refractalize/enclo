@@ -8,6 +8,7 @@ name = "enclo-secrets"
 path = "src/main.rs"
 
 [dependencies]
+enclo-logging = { path = "../enclo-logging" }
 enclo-backend-protocol = { path = "../enclo-backend-protocol" }
 
 # async runtime

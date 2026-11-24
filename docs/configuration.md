@@ -8,7 +8,7 @@ After installing an updated binary, restart an already-running daemon with `syst
 
 Without a target selector, Enclo searches the current directory and its parents for the nearest `.enclo.toml`. Only that file is used; parent configurations are not merged. If none exists, the central `default` profile is used. The implicit choice is printed to stderr. A discovered invalid, unreadable or untrusted file causes an error without falling back.
 
-Use `-d/--directory PATH` to search from a specific directory with no fallback if no workspace config exists. `-C/--container NAME` selects a standalone central profile by filename stem, and `-c/--config PATH` selects an explicit file. These selectors are mutually exclusive, may appear before or after commands, and replace positional target names.
+Use `-d/--directory PATH` to search from a specific directory with no fallback if no workspace config exists. `-C/--host NAME` selects a standalone central profile by filename stem, and `-c/--config PATH` selects an explicit file. These selectors are mutually exclusive, may appear before or after commands, and replace positional target names.
 
 ```toml
 [container]
@@ -25,7 +25,7 @@ First use asks for approval in an interactive terminal, showing the selected pro
 
 Each workspace has a stable `enclo-workspace-<directory-hash>` container identity and separate runtime services, including proxy and secrets processes. Repeated invocations reuse that instance. Changed local or central configuration requires `enclo restart` before entering a running instance. Persistent volumes from the central profile remain shared unless a managed home is enabled as described below. Workspace home overlays are not implemented.
 
-Unnamed `run`, `start`, `enter`, `exec`, `stop`, `restart`, `reload` and `setup-volume` commands use workspace discovery. `status` without a selector still lists all instances. `-C/--container` and `-c/--config` bypass discovery. `untrust` accepts `-d/--directory` but no other target selector; `serve` accepts none. `enter` and `exec` preserve the selected directory's subdirectory under the workspace mount (`--directory` when supplied, otherwise the host current directory); `--workdir` overrides this.
+Unnamed `run`, `start`, `enter`, `exec`, `stop`, `restart`, `reload` and `setup-volume` commands use workspace discovery. `status` without a selector still lists all instances. `-C/--host` and `-c/--config` bypass discovery. `untrust` accepts `-d/--directory` but no other target selector; `serve` accepts none. `enter` and `exec` preserve the selected directory's subdirectory under the workspace mount (`--directory` when supplied, otherwise the host current directory); `--workdir` overrides this.
 
 ## Persistent instance homes and initialization
 

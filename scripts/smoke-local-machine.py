@@ -86,7 +86,7 @@ def main():
                 stream.write('\n[systemd]\nenabled=true\nmask=' + json.dumps(masks) + '\n')
         scope = hashlib.sha256(str(config.resolve()).encode()).hexdigest()
         container_name = f'enclo-{scope[:12]}-dev'
-        env = dict(os.environ, ENCLO_CONFIG_DIR=str(config), ENCLO_RUNTIME_DIR=str(runtime), ENCLO_STATE_DIR=str(root / "state"))
+        env = dict(os.environ, ENCLO_LOG_TARGET="file", ENCLO_CONFIG_DIR=str(config), ENCLO_RUNTIME_DIR=str(runtime), ENCLO_STATE_DIR=str(root / "state"))
         # Avoid shell/mise shims and inherited config-root overrides.
         env['PATH'] = '/usr/bin:/bin'
 

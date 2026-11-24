@@ -90,6 +90,7 @@ auth={{type="bearer",secret="TOKEN"}}
     fs::write(&config, &text).unwrap();
     let mut host = Process(
         Command::new(env!("CARGO_BIN_EXE_enclo-secrets"))
+            .env("ENCLO_LOG_TARGET", "file")
             .args(["serve", "--store-only", "--config"])
             .arg(&config)
             .arg("--socket")
@@ -115,6 +116,7 @@ auth={{type="bearer",secret="TOKEN"}}
     let addr = listener.local_addr().unwrap();
     let fd = listener.as_raw_fd();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo-secrets"));
+    cmd.env("ENCLO_LOG_TARGET", "file");
     cmd.args(["serve", "--config"])
         .arg(&config)
         .arg("--store-socket")

@@ -40,6 +40,7 @@ if [ "${FAKE_FAILURE:-}" = 1 ]; then exit 7; fi
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file");
         cmd.current_dir(&self.0)
             .env("HOME", self.0.join("home"))
             .env("CODEX_HOME", self.0.join("home/.codex"))

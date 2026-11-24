@@ -6,7 +6,7 @@ For named SSH environments, use `enclo host start NAME`, `enclo host status NAME
 
 Without a selector, top-level lifecycle commands discover the nearest `.enclo.toml` in the current directory or a parent, falling back to the central `default` profile if none exists. The implicit choice is printed to stderr. A discovered invalid, unreadable or untrusted file causes an error, never fallback. `enclo status` without a selector lists all instances.
 
-`enclo untrust [-d PATH]` revokes approval for the nearest workspace configuration from that directory (current directory by default). It does not stop a running container and does not accept `--container` or `--config`. `enclo serve` and `enclo auth` accept no target selectors.
+`enclo untrust [-d PATH]` revokes approval for the nearest workspace configuration from that directory (current directory by default). It does not stop a running container and does not accept `--host` or `--config`. `enclo serve` and `enclo auth` accept no target selectors.
 
 ---
 
@@ -15,7 +15,7 @@ Without a selector, top-level lifecycle commands discover the nearest `.enclo.to
 | Flag | Description |
 |---|---|
 | `-d, --directory <PATH>` | Search PATH and its parents for a workspace configuration. Error if none exists; no central-default fallback. |
-| `-C, --container <NAME>` | Select standalone central profile `~/.config/enclo/hosts/<NAME>.toml`, bypassing workspace discovery. NAME is the profile filename stem, not its Podman `container.name`. |
+| `-C, --host <NAME>` | Select standalone central profile `~/.config/enclo/hosts/<NAME>.toml`, bypassing workspace discovery. `--container` remains a compatibility alias. NAME is the profile filename stem, not its Podman `container.name`. |
 | `-c, --config <PATH>` | Select an explicit configuration file, bypassing discovery. |
 
 These selectors are mutually exclusive and may appear before or after the command, including under `home init`. `[TARGET]` below means any one of them, or omission for implicit discovery/default selection. Positional target names are no longer accepted.

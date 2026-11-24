@@ -27,9 +27,10 @@ Positional target names are not accepted.
 Search this directory and its parents for .enclo.toml. Error if none is found;
 never fall back to a standalone central profile for an explicit directory.
 .TP
-.BR \-C ", " \-\-container " " \fINAME\fR
+.BR \-C ", " \-\-host " " \fINAME\fR
 Select the standalone central profile ~/.config/enclo/hosts/<NAME>.toml.
 NAME is the profile filename stem, not the Podman container.name setting.
+The old \-\-container spelling remains a compatibility alias.
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
 Select an explicit configuration file, bypassing workspace discovery.

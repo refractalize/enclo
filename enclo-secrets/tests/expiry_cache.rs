@@ -65,6 +65,7 @@ mode="allow-all"
     .unwrap();
     let mut child = Process(
         Command::new(env!("CARGO_BIN_EXE_enclo-secrets"))
+            .env("ENCLO_LOG_TARGET", "file")
             .args(["serve", "--config"])
             .arg(&config)
             .env("PATH", &bin)

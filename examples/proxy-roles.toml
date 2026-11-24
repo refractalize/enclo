@@ -1,0 +1,79 @@
+# Secrets config demonstrating proxy *roles*: multiple caches with their own
+# TTLs and a set of secrets scoped per role.
+#
+# A role is identified by the basic-auth username a client connects with.
+# In the container, request a role credential at runtime:
+#
+#   enclo proxy -r ci -- curl https://api.github.com/...
+#
+# `enclo proxy -r <role>` asks the secret service for a fresh username/password
+# (a signed JWT) for that role, then runs the command with HTTP(S)_PROXY set to
+# the proxy using those credentials. With no `-r`, the default credential is
+# used, which can see every rule.
+
+# Default cache, used by the default credential and by roles that don't
+# override the TTLs below.
+[store.cache]
+idle_ttl = "10m"
+max_ttl  = "1h"
+
+[store.confirm]
+enabled     = true
+debounce_ms = 50
+
+[[store.routes]]
+patterns = ["GITHUB_*", "DEPLOY_*"]
+backend  = "pass"
+
+[[store.backends]]
+name = "pass"
+
+[secrets.access]
+mode  = "deny-all"
+allow = ["GITHUB_TOKEN", "DEPLOY_TOKEN"]
+
+[proxy]
+enabled = true
+listen  = "127.0.0.1:8080"
+# Default lifetime for issued role credentials (JWT expiry). Override per role.
+credential_ttl = "12h"
+
+[proxy.tls]
+ca_cert = "certs/ca.crt"
+ca_key  = "certs/ca.key"
+
+# --- Roles ---------------------------------------------------------------
+
+# "ci": short-lived, dedicated cache, and eager loading — when the credential
+# is issued, every secret this role can reach is fetched (and confirmed) up
+# front. If any is denied, the credential is NOT issued.
+[[proxy.roles]]
+name          = "ci"
+idle_ttl      = "2m"
+max_ttl       = "10m"
+load_secrets  = "eager"
+credential_ttl = "1h"
+
+# "deploy": lazy (the default) and no TTL override, so it shares the default
+# cache. The role still scopes which rules it can use.
+[[proxy.roles]]
+name = "deploy"
+
+# --- Rules ---------------------------------------------------------------
+
+# Unroled rule: usable only by the default credential (no `-r`).
+[[proxy.rules]]
+domain = "api.github.com"
+auth   = { type = "bearer", secret = "GITHUB_TOKEN" }
+
+# Roled rule: usable by the "ci" role (and the default credential).
+[[proxy.rules]]
+domain = "github.com"
+auth   = { type = "basic", username = "git", secret = "GITHUB_TOKEN" }
+roles  = ["ci"]
+
+# Shared by multiple roles.
+[[proxy.rules]]
+domain = "deploy.example.com"
+auth   = { type = "header", name = "X-Deploy-Token", secret = "DEPLOY_TOKEN" }
+roles  = ["ci", "deploy"]

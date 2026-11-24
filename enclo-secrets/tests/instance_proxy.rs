@@ -36,6 +36,7 @@ fn free_addr() -> SocketAddr {
 fn spawn(config: &Path, listen: Option<&str>, log: &Path) -> Process {
     let log = fs::File::create(log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_enclo-secrets"));
+    command.env("ENCLO_LOG_TARGET", "file").env("RUST_LOG", "info");
     command.args(["serve", "--config"]).arg(config);
     if let Some(listen) = listen {
         command.args(["--listen", listen]);
@@ -56,6 +57,7 @@ fn spawn_with_fd(config: &Path, log: &Path) -> (Process, SocketAddr) {
     let fd = listener.as_raw_fd();
     let log = fs::File::create(log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_enclo-secrets"));
+    command.env("ENCLO_LOG_TARGET", "file").env("RUST_LOG", "info");
     command
         .args(["serve", "--config"])
         .arg(config)

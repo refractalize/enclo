@@ -71,6 +71,7 @@ enabled=false
             fs::write(&config, text).unwrap();
         }
         let out = Command::new(env!("CARGO_BIN_EXE_enclo"))
+            .env("ENCLO_LOG_TARGET", "file")
             .args(["run", "--config"])
             .arg(&config)
             .env(

@@ -74,6 +74,7 @@ impl Fixture {
     }
     fn cli(&self, action: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file");
         cmd.arg(action)
             .arg("--profile")
             .arg(self.root.join("profile.toml"))
@@ -83,6 +84,7 @@ impl Fixture {
     }
     fn named_cli(&self, action: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file");
         cmd.arg(action)
             .arg("--runtime-dir")
             .arg(&self.root)
@@ -457,7 +459,9 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     fs::write(f.root.join("known_hosts"), "").unwrap();
     let untrusted = f.services_run().output().unwrap();
     assert!(!untrusted.status.success());
-    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("Host key verification failed"));
+    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("ssh.log"));
+    assert!(fs::read_to_string(f.root.join("connections/profile/ssh.log"))
+        .unwrap().contains("Host key verification failed"));
     assert!(fs::read(f.root.join("known_hosts")).unwrap().is_empty());
     assert!(f.children[0].try_wait().unwrap().is_none());
 }
@@ -528,6 +532,7 @@ secret = "PROXY_ONLY"
     // Relative runtime roots must still work when the credential process uses
     // the policy directory as its working directory.
     let mut command = Command::new(env!("CARGO_BIN_EXE_enclo"));
+    command.env("ENCLO_LOG_TARGET", "file");
     command
         .args(["services", "run", "--profile"])
         .arg(f.root.join("profile.toml"))

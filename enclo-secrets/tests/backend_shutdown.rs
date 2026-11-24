@@ -54,6 +54,7 @@ path={:?}
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo-secrets"));
+    cmd.env("ENCLO_LOG_TARGET", "file");
     cmd.args(["serve", "--config"])
         .arg(&config)
         .env("PATH", &bin)

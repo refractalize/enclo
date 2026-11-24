@@ -1,0 +1,60 @@
+# Secrets config with GitHub token fetched from pass and injected via HTTPS proxy.
+#
+# Usage in container config:
+#   [modules.secrets]
+#   enabled = true
+#   config  = "examples/github-pass.toml"
+#   mode    = "explicit"   # sets $ENCLO_PROXY; use "implicit" to set $HTTP_PROXY/$HTTPS_PROXY
+
+# Default route cache settings so you're not asked on every request.
+# Idle TTL resets on each access; max TTL is a hard ceiling.
+[store.cache]
+idle_ttl = "10m"
+max_ttl  = "1h"
+
+# Ask for confirmation before releasing any secret.
+# Requests arriving within 50ms of each other are batched into one prompt.
+[store.confirm]
+enabled     = true
+debounce_ms = 50
+
+# Route all GitHub-related secrets to pass.
+[[store.routes]]
+patterns = ["GITHUB_*"]
+backend  = "pass"
+
+[[store.backends]]
+name = "pass"
+
+# Access control: only allow the secrets used by the proxy rules below.
+[secrets.access]
+mode  = "deny-all"
+allow = ["GITHUB_TOKEN"]
+
+# HTTPS MitM proxy: inject authorization headers for GitHub domains.
+[proxy]
+enabled = true
+listen  = "127.0.0.1:8080"
+
+[proxy.tls]
+ca_cert = "certs/ca.crt"
+ca_key  = "certs/ca.key"
+
+# Inject a bearer token for the GitHub API.
+# Requires: pass show GITHUB_TOKEN
+[[proxy.rules]]
+domain = "api.github.com"
+auth   = { type = "bearer", secret = "GITHUB_TOKEN" }
+
+# Inject basic auth for git-over-HTTPS.
+# Username is literal; password comes from pass.
+# Requires: pass show GITHUB_TOKEN
+[[proxy.rules]]
+domain = "github.com"
+auth   = { type = "basic", username = "git", secret = "GITHUB_TOKEN" }
+
+# Raw file and archive downloads.
+# Requires: pass show GITHUB_TOKEN
+[[proxy.rules]]
+domain = "raw.githubusercontent.com"
+auth   = { type = "bearer", secret = "GITHUB_TOKEN" }

@@ -31,12 +31,9 @@ pub async fn start(
     let runtime = Runtime::resolve(&path, root)?;
     crate::connection_runtime::prepare(&runtime.dir)?;
     let log_path = runtime.dir.join("supervisor.log");
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&log_path)?;
+    let log_target = enclo_logging::Target::from_env()?;
+    let log = log_target.open(&log_path)?;
+    let log_location = log_target.location(&log_path);
     let (parent, child_socket) = StdStream::pair()?;
     parent.set_nonblocking(true)?;
     let mut parent = UnixStream::from_std(parent)?;
@@ -53,6 +50,7 @@ pub async fn start(
         command.arg("--state-dir").arg(state);
     }
     command
+        .env("ENCLO_LOG_TARGET", log_target.as_str())
         .args(["services", "run", "--profile"])
         .arg(&path)
         .arg("--runtime-dir")
@@ -106,7 +104,7 @@ pub async fn start(
     match result {
         Ok(status) => {
             launch.ready = true;
-            eprintln!("Services started; log: {}", log_path.display());
+            eprintln!("Services started; log: {}", log_location);
             Ok(status)
         }
         Err(error) => {
@@ -122,7 +120,7 @@ pub async fn start(
                 let _ = launch.child.kill().await;
             }
             Err(error)
-                .with_context(|| format!("could not start services; log: {}", log_path.display()))
+                .with_context(|| format!("could not start services; log: {}", log_location))
         }
     }
 }

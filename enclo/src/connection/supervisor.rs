@@ -254,6 +254,7 @@ async fn run_inner(
         services.stop().await?;
         return Err(error);
     }
+    tracing::info!(connection = %path.display(), "services ready");
     if let Some(mut stream) = startup.take() {
         let reply = Reply {
             status: Some(serde_json::to_value(snapshot(&path, &services, &None)?)?),
@@ -277,7 +278,7 @@ async fn run_inner(
                 if let Some(desktop) = &mut services.desktop {
                     match desktop.exited() {
                         Ok(true) => {
-                            last_error = Some("desktop proxy exited; inspect dbus.log and reload to reconnect".into());
+                            last_error = Some("desktop proxy exited; inspect desktop diagnostics and reload to reconnect".into());
                             if let Err(error) = services.stop().await { break Err(error); }
                         }
                         Ok(false) => (),
@@ -287,7 +288,7 @@ async fn run_inner(
                 if let Some(host) = &mut services.host {
                     match host.exited() {
                         Ok(true) => {
-                            last_error = Some("host secrets service exited; inspect host-services.log and reload to reconnect".into());
+                            last_error = Some("host secrets service exited; inspect service diagnostics and reload to reconnect".into());
                             if let Err(error) = services.stop().await { break Err(error); }
                         }
                         Ok(false) => (),
@@ -313,6 +314,10 @@ async fn run_inner(
                     b"status" => { let _ = send(&mut stream, snapshot(&path, &services, &last_error)).await; }
                     b"reload" => {
                         let result = reload(&path, &mut services, config_root, root, state_root).await;
+                        match &result {
+                            Ok(()) => tracing::info!(connection = %path.display(), "services reloaded"),
+                            Err(error) => tracing::warn!(connection = %path.display(), %error, "services reload failed"),
+                        }
                         last_error = result.as_ref().err().map(|e| format!("{e:#}"));
                         let reply = result.and_then(|_| snapshot(&path, &services, &last_error));
                         let _ = send(&mut stream, reply).await;
@@ -329,6 +334,7 @@ async fn run_inner(
         }
     };
     services.stop().await?;
+    tracing::info!(connection = %path.display(), "services stopped");
     outcome
 }
 

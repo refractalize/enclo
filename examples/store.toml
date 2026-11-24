@@ -1,0 +1,41 @@
+# Reference snippet showing all store configuration options.
+# Copy the relevant sections into your secrets config file.
+
+# Default cache settings inherited by each route. Every route has its own cache.
+# Omit this section if routes will configure caching individually.
+[store.cache]
+idle_ttl = "10m"    # evict after 10 minutes of no access
+max_ttl  = "1h"     # hard ceiling regardless of access
+# mlock = false     # set true to prevent cache pages from swapping to disk
+
+# Ask for confirmation (via pinentry on Linux, native dialog on macOS) before
+# releasing any secret. Omit this section to allow all requests without prompting.
+[store.confirm]
+enabled     = true
+debounce_ms = 50    # batch requests arriving within 50ms into one prompt
+
+# Route secrets to backends by wildcard pattern.
+# Routes are evaluated in order; first match wins.
+[[store.routes]]
+patterns = ["GITHUB_*", "NPM_*"]
+backend  = "pass"
+idle_ttl = "30m" # override one default directly on the route
+
+[[store.routes]]
+patterns = ["AWS_CREDENTIALS?profile=production-*"]
+backend  = "aws-vault"
+cache    = false # always confirm and fetch this route
+
+[[store.routes]]
+patterns = ["AWS_CREDENTIALS"] # fallback for all other profiles
+backend  = "aws-vault"
+
+# Backend processes are looked up as enclo-secret-store-<name> on $PATH.
+[[store.backends]]
+name = "pass"
+
+[[store.backends]]
+name = "aws-vault"
+
+[store.backends.env]
+AWS_VAULT_BACKEND = "pass"

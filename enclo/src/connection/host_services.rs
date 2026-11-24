@@ -230,13 +230,9 @@ impl HostServices {
         } else {
             None
         };
-        let log = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.parent().unwrap().join("host-services.log"))?;
+        let log_target = enclo_logging::Target::from_env()?;
+        let log = log_target.open(&self.dir.parent().unwrap().join("host-services.log"))?;
+        cmd.env("ENCLO_LOG_TARGET", log_target.as_str());
         cmd.stdout(log.try_clone()?).stderr(log);
         let child = cmd.spawn()?;
         self.group = child.id().map(|id| id as i32);
@@ -246,7 +242,7 @@ impl HostServices {
         loop {
             ensure!(
                 !self.exited()?,
-                "host secrets service exited; see host-services.log"
+                "host secrets service exited; inspect service diagnostics"
             );
             if self.dir.join("ready").exists()
                 && (!self.prepared.socket_enabled
@@ -258,7 +254,7 @@ impl HostServices {
             }
             ensure!(
                 tokio::time::Instant::now() < deadline,
-                "host secrets readiness timed out; see host-services.log"
+                "host secrets readiness timed out; inspect service diagnostics"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

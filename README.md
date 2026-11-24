@@ -167,3 +167,7 @@ systemd/                      user service units
 examples/                     annotated config examples
 man/                          man pages
 ```
+
+Host diagnostics default to journald on Linux (`journalctl -t enclo`). Set
+`ENCLO_LOG_TARGET=file` to retain file logging for tests or systems without
+journald. See [logging](docs/ssh-environments.md#logging).
