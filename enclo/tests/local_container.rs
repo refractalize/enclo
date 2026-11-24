@@ -104,6 +104,8 @@ elif a[0] == 'exec':
         if (root/'fail-nested').exists(): sys.exit(7)
     elif 'unshare' in a:
         assert (root/'nested-ready').exists() and '--remote=false' in a
+        assert 'HOME=/home/dev' in a and f'{os.getuid()}:{os.getgid()}' in a
+        assert f'XDG_RUNTIME_DIR=/run/user/{os.getuid()}' in a
         assert '--mount-proc' in a[-1] or 'mount --rbind /proc' in a[-1]
         if (root/'fail-proc').exists(): sys.exit(9)
     elif 'id' in a: print(os.getuid())
@@ -780,9 +782,40 @@ fn nested_proc_mode_is_explicit_and_probe_failure_stops_machine() {
 }
 
 #[test]
+fn nested_podman_supports_unmanaged_homes() {
+    for mount in [
+        "",
+        "volumes=['/tmp/dev-home:/home/dev']",
+        "volumes=['volume:/home/dev']",
+    ] {
+        let f = Fixture::new();
+        fs::write(f.dir.join("config/hosts/dev.toml"), format!(
+            "[container]\nimage='fixture:latest'\n{mount}\n[ssh]\nuser='dev'\n[nested_podman]\nenabled=true\nproc_mount='host'\n"
+        )).unwrap();
+        f.ok(&["host", "start", "dev"]);
+        assert!(f.dir.join("nested-ready").exists());
+        assert!(!f.dir.join("volume.json").exists());
+        f.ok(&["host", "recreate", "dev", "--force"]);
+        assert!(f.dir.join("nested-ready").exists());
+    }
+}
+
+#[test]
+fn nested_podman_rejects_root_account_and_stops_machine() {
+    let f = Fixture::new();
+    fs::write(f.dir.join("config/hosts/dev.toml"),
+        "[container]\nimage='fixture:latest'\n[ssh]\nuser='root'\n[nested_podman]\nenabled=true\n"
+    ).unwrap();
+    let result = f.run(&["host", "start", "dev"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be non-root"));
+    assert!(!f.dir.join("nested-ready").exists());
+    assert_eq!(f.ok(&["host", "status", "dev"])["running"], false);
+}
+
+#[test]
 fn machine_features_reject_conflicts_before_podman() {
     for extra in [
-        "[nested_podman]\nenabled=true",
         "[nested_podman]\nproc_mount='host'",
         "[nested_podman]\nproc_mount='invalid'",
         "[gpu]\nnvidia=['all --privileged']",

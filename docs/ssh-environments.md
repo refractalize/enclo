@@ -957,10 +957,12 @@ namespace and mount proc before readiness (requires util-linux `unshare`, `mount
 and `umount` in the image).
 It runs again after each start, before home initialization, and stops the machine
 on failure. `XDG_RUNTIME_DIR=/run/user/UID` is supplied to enclo sessions; nested
-storage lives in the managed home. Nested cgroups are disabled and the default
-nested network is the outer machine's network. Nested containers can request
-another supported network explicitly. Image/volume storage survives recreation;
-running inner processes do not. No host Podman/Docker sockets are exposed.
+storage lives in the SSH user’s home. A managed home is optional: an explicit
+bind mount or named volume can also preserve that storage. Without persistent
+home storage, nested images and volumes are lost on recreation. Nested cgroups
+are disabled and the default nested network is the outer machine's network. Nested containers can request
+another supported network explicitly. Running inner processes do not survive
+recreation. No host Podman/Docker sockets are exposed.
 
 `nested_podman.proc_mount` defaults to `"private"`. NVIDIA CDI may overlay
 `/proc/driver/nvidia/params` to report `ModifyDeviceFiles: 0`, preventing NVIDIA

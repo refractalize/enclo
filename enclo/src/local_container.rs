@@ -535,7 +535,7 @@ impl LocalContainer {
             ]))
             .await?;
         }
-        self.setup_nested(&config, home.as_ref(), id).await?;
+        self.setup_nested(&config, id).await?;
         let host_key = output(podman().args([
             "exec",
             "--user=0",

@@ -75,10 +75,6 @@ impl Config {
             );
         }
         if self.nested_podman.enabled {
-            ensure!(
-                self.home.enabled,
-                "nested_podman requires home.enabled=true for persistent storage"
-            );
             for entry in &self.container.env {
                 ensure!(
                     ![
@@ -207,17 +203,30 @@ impl LocalContainer {
         }
         Ok(())
     }
-    pub(super) async fn setup_nested(
-        &self,
-        config: &Config,
-        home: Option<&managed_home::HomeSpec>,
-        id: &str,
-    ) -> Result<()> {
+    pub(super) async fn setup_nested(&self, config: &Config, id: &str) -> Result<()> {
         if !config.nested_podman.enabled {
             return Ok(());
         }
-        let home = home.context("nested Podman needs a managed home")?;
         let result: Result<()> = async {
+            // Account identity is independent of how the home directory is stored.
+            let account = output(podman().args([
+                "exec", "--user=0", id, "getent", "passwd", &config.ssh.user,
+            ]))
+            .await
+            .context("nested Podman requires an existing SSH user and getent in the container")?;
+            let account = String::from_utf8(account)?;
+            let fields: Vec<_> = account.trim_end().split(':').collect();
+            ensure!(fields.len() == 7 && fields[0] == config.ssh.user, "invalid nested Podman SSH account");
+            let uid: u32 = fields[2].parse()?;
+            let gid: u32 = fields[3].parse()?;
+            let home = fields[5];
+            ensure!(uid != 0 && uid == unsafe { libc::geteuid() },
+                "nested Podman SSH user must be non-root and have the host UID for keep-id mapping");
+            ensure!(Path::new(home).is_absolute() && home != "/"
+                && !home.chars().any(char::is_control)
+                && Path::new(home).components().all(|c| matches!(c,
+                    std::path::Component::RootDir | std::path::Component::Normal(_))),
+                "invalid nested Podman home directory");
             output(podman().args([
                 "exec",
                 "--user=0",
@@ -225,19 +234,19 @@ impl LocalContainer {
                 "python3",
                 "-c",
                 include_str!("../modules/nested_podman.py"),
-                &home.uid.to_string(),
-                &home.gid.to_string(),
+                &uid.to_string(),
+                &gid.to_string(),
                 config.nested_podman.proc_mount.as_str(),
             ]))
             .await?;
             output(podman().args([
                 "exec",
                 "--user",
-                &format!("{}:{}", home.uid, home.gid),
+                &format!("{uid}:{gid}"),
                 "--env",
-                &format!("HOME={}", home.path),
+                &format!("HOME={home}"),
                 "--env",
-                &format!("XDG_RUNTIME_DIR=/run/user/{}", home.uid),
+                &format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
                 id,
                 "podman",
                 "--remote=false",
