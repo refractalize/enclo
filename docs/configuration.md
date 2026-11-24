@@ -225,6 +225,11 @@ volumes = [
 ```
 
 Additional volume mounts in `host:container[:options]` format, added on top of whatever modules inject.
+Both source and destination are required. Destination-only entries such as
+`"/data"`, source-only entries such as `"myvolume"`, and empty sides are rejected.
+For private storage in SSH host profiles, use
+[`[[instance_volumes]]`](ssh-environments.md#instance-volumes-and-shared-mappings);
+explicit host paths and named-volume sources remain shared mappings.
 
 **Path specifiers** (expanded before passing to Podman):
 

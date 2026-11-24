@@ -579,6 +579,7 @@ fn environment(
     path: &Path,
     root: Option<&Path>,
     owner: bool,
+    workdir: Option<String>,
     args: Vec<String>,
 ) -> Result<Environment<SshMachine, SshServices, SshSessions>> {
     let runtime = Runtime::resolve(path, root)?;
@@ -590,6 +591,10 @@ fn environment(
     } else {
         None
     };
+    let mut session_profile = profile.clone();
+    if let Some(workdir) = workdir {
+        session_profile.session.workdir = Some(workdir);
+    }
     Ok(Environment::new(
         SshMachine(profile.clone()),
         SshServices {
@@ -605,7 +610,7 @@ fn environment(
             desktop: None,
         },
         SshSessions {
-            profile,
+            profile: session_profile,
             args,
             environment_file,
         },
@@ -630,8 +635,13 @@ pub async fn shell(
     root: Option<&Path>,
     config_root: &Path,
     state_root: Option<&Path>,
+    workdir: Option<String>,
     args: Vec<String>,
 ) -> Result<i32> {
+    ensure!(
+        !workdir.as_ref().is_some_and(|dir| dir.contains('\0')),
+        "working directory must not contain NUL"
+    );
     ConnectionProfile::load(path)?;
     supervisor::ensure_running(path, root, config_root, state_root).await?;
     let mut profile = ConnectionProfile::load(path)?;
@@ -640,7 +650,7 @@ pub async fn shell(
         .await?;
     let runtime = Runtime::resolve(path, root)?;
     runtime.check(&profile).await?;
-    let mut env = environment(profile.clone(), path, root, false, args)?;
+    let mut env = environment(profile.clone(), path, root, false, workdir, args)?;
     let registry = crate::session_registry::Registry::resolve(path, root)?;
     let id = env.open_session().await?;
     let registration = match registry.register(profile.target.ssh) {

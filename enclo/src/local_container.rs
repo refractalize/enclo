@@ -1,7 +1,7 @@
 //! Local Podman machines. No host systemd, D-Bus, or persistent enclo daemon.
 mod features;
 mod init;
-pub mod managed_home;
+pub mod instance_volumes;
 mod ssh_export;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,10 @@ struct Config {
     ssh: Ssh,
     #[serde(default)]
     systemd: Systemd,
-    #[serde(default, skip_serializing_if = "managed_home::HomeConfig::disabled")]
-    home: managed_home::HomeConfig,
+    #[serde(default, skip_serializing_if = "instance_volumes::HomeConfig::disabled")]
+    home: instance_volumes::HomeConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instance_volumes: Vec<instance_volumes::InstanceVolume>,
     #[serde(default, skip_serializing_if = "features::NestedPodman::disabled")]
     nested_podman: features::NestedPodman,
     #[serde(default, skip_serializing_if = "features::Gpu::disabled")]
@@ -42,7 +44,7 @@ struct Container {
     image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hostname: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::volume_mapping::deserialize")]
     volumes: Vec<String>,
     #[serde(default)]
     env: Vec<String>,
@@ -114,7 +116,8 @@ pub struct Endpoint {
     pub running: bool,
     pub port: Option<u16>,
     pub state_directory: PathBuf,
-    pub home: Option<managed_home::HomeSpec>,
+    pub home: Option<instance_volumes::VolumeMount>,
+    pub instance_volumes: Vec<instance_volumes::InstanceVolumeSpec>,
 }
 
 pub struct LocalContainer {
@@ -197,7 +200,7 @@ impl LocalContainer {
         Ok(file)
     }
     fn config(&self) -> Result<Config> {
-        let config: Config = toml::from_str(&fs::read_to_string(&self.config).with_context(|| format!("read {}", self.config.display()))?).context("local SSH container config requires [container] and [ssh]; legacy modules are not supported by this backend")?;
+        let mut config: Config = toml::from_str(&fs::read_to_string(&self.config).with_context(|| format!("read {}", self.config.display()))?).context("local SSH container config requires [container] and [ssh]; legacy modules are not supported by this backend")?;
         ensure!(
             !config.container.image.is_empty() && !config.container.image.starts_with('-'),
             "invalid container image"
@@ -223,7 +226,7 @@ impl LocalContainer {
                 "container.hostname must be a hostname of at most 64 ASCII characters, with alphanumeric labels separated by dots and optional internal hyphens"
             );
         }
-        config.home.validate()?;
+        config.normalize_volumes()?;
         config.container.init.validate()?;
         config.validate_features()?;
         Ok(config)
@@ -290,6 +293,7 @@ impl LocalContainer {
             running: value["State"]["Running"] == true,
             port,
             state_directory: self.state.clone(),
+            instance_volumes: instance_volumes::recorded_volumes(value)?,
             home: value["Config"]["Labels"]["io.enclo.home"]
                 .as_str()
                 .map(serde_json::from_str)
@@ -322,11 +326,9 @@ impl LocalContainer {
                 "container bootstrap is not in this persistent state directory; use its original --state-dir or enclo host recreate to migrate"
             );
         }
-        let home = self.plan_home(&config, existing.as_ref()).await?;
+        let volumes = self.plan_instance_volumes(&config, existing.as_ref()).await?;
         if existing.is_none() {
-            if let Some(home) = &home {
-                self.prepare_home(&config, home).await?;
-            }
+            self.prepare_instance_volumes(&config, &volumes).await?;
         }
         let key = self.state.join("client_ed25519");
         if !key.exists() {
@@ -379,11 +381,15 @@ impl LocalContainer {
                     .map(|p| p.to_string())
                     .unwrap_or_default()
             ));
-            if let Some(home) = &home {
-                cmd.arg("--volume")
-                    .arg(format!("{}:{}:nocopy", home.volume, home.path));
-                cmd.arg("--label")
-                    .arg(format!("io.enclo.home={}", serde_json::to_string(home)?));
+            for spec in &volumes {
+                let mount = &spec.mount;
+                cmd.arg("--volume").arg(format!("{}:{}:nocopy", mount.volume, mount.path));
+                if config.home.enabled && spec.name == "home" {
+                    cmd.arg("--label").arg(format!("io.enclo.home={}", serde_json::to_string(mount)?));
+                }
+            }
+            if !volumes.is_empty() {
+                cmd.arg("--label").arg(format!("io.enclo.instance-volumes={}", serde_json::to_string(&volumes)?));
             }
             if let Some(hostname) = &config.container.hostname {
                 cmd.arg("--hostname").arg(hostname);
@@ -553,9 +559,7 @@ impl LocalContainer {
         let instance = self.state.join("instances").join(id);
         private_dir(&self.state.join("instances"))?;
         private_dir(&instance)?;
-        if let Some(home) = &home {
-            self.initialize_home(&config, home, &value, false).await?;
-        }
+        self.initialize_instance_volumes(&config, &volumes, &value).await?;
         self.initialize_container(&config, &value, false).await?;
         let known_hosts = instance.join("known_hosts");
         let pinned = format!("enclo-{id} {} {}\n", parts[0], parts[1]);
@@ -701,7 +705,7 @@ impl LocalContainer {
         output(podman().args(["image", "inspect", &config.container.image])).await
             .context("recreate requires an available local image; build or pull it first (existing container retained)")?;
         self.migrate_identity()?;
-        self.plan_home(&config, None).await?;
+        self.plan_instance_volumes(&config, None).await?;
         self.remove_locked(force).await?;
         self.start_locked(config).await
     }

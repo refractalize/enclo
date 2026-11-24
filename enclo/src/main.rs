@@ -110,6 +110,9 @@ enum Command {
         /// Runtime parent directory (overrides ENCLO_RUNTIME_DIR; same as services run)
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
+        /// Starting directory inside the target; overrides session.workdir in the profile
+        #[arg(long)]
+        workdir: Option<String>,
         /// Remote command and literal arguments; omit for an interactive shell
         #[arg(last = true)]
         cmd: Vec<String>,
@@ -218,6 +221,8 @@ enum HostAction {
     Export { name: String, #[arg(long)] ssh_alias: Option<String>, #[arg(long)] add: bool },
     /// Initialize a managed home; --rerun explicitly reapplies the configured script
     HomeInit { name: String, #[arg(long)] rerun: bool },
+    /// Initialize an instance volume; --rerun explicitly reapplies its script
+    VolumeInit { name: String, volume: String, #[arg(long)] rerun: bool },
     Start(ConnectionName),
     Status(ConnectionName),
     List,
@@ -306,8 +311,13 @@ async fn main() -> Result<()> {
                 if !add { print!("{text}"); }
                 return Ok(());
             }
+            if let HostAction::VolumeInit { name, volume, rerun } = &action {
+                let machine = enclo::local_container::LocalContainer::new(name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&machine.volume_init(volume, *rerun).await?)?);
+                return Ok(());
+            }
             let (operation, name, force) = match action {
-                HostAction::Export { .. } => unreachable!(),
+                HostAction::Export { .. } | HostAction::VolumeInit { .. } => unreachable!(),
                 HostAction::HomeInit { name, rerun } => ("home-init", Some(name), rerun),
                 HostAction::Init { name, rerun } => ("init", Some(name), rerun),
                 HostAction::Start(selected) => ("start", selected.name, false),
@@ -450,6 +460,7 @@ async fn main() -> Result<()> {
             name,
             profile,
             runtime_dir,
+            workdir,
             cmd,
         } => {
             anyhow::ensure!(
@@ -457,7 +468,15 @@ async fn main() -> Result<()> {
                 "session uses --profile, not container selectors"
             );
             let profile = enclo::profiles::connection(&config_dir(), name.as_deref(), profile.as_deref())?;
-            let code = enclo::connection::shell(&profile, runtime_dir.as_deref(), &config_dir(), cli.state_dir.as_deref(), cmd).await?;
+            let code = enclo::connection::shell(
+                &profile,
+                runtime_dir.as_deref(),
+                &config_dir(),
+                cli.state_dir.as_deref(),
+                workdir,
+                cmd,
+            )
+            .await?;
             std::process::exit(code);
         }
         Command::Auth {
@@ -839,6 +858,24 @@ mod cli_tests {
             Command::Session { name: Some(name), cmd, .. } if name == "work" && cmd == ["echo", "arg"]));
         for args in [vec!["enclo", "services", "list"], vec!["enclo", "sessions", "list"], vec!["enclo", "sessions", "list", "work"], vec!["enclo", "sessions", "stop", "--connection", "work", "--all"]] {
             assert!(Cli::try_parse_from(args).is_ok());
+        }
+    }
+
+    #[test]
+    fn session_accepts_workdir_for_shells_and_commands() {
+        for selector in [vec!["work"], vec!["--profile", "work.toml"]] {
+            for command in [vec![], vec!["--", "pwd", "--workdir"]] {
+                let mut args = vec!["enclo", "session"];
+                args.extend(selector.clone());
+                args.extend(["--workdir", "/workspace/my project"]);
+                args.extend(command.clone());
+                let cli = Cli::try_parse_from(args).unwrap();
+                assert!(
+                    matches!(cli.command, Command::Session { workdir: Some(dir), cmd, .. }
+                    if dir == "/workspace/my project"
+                        && cmd == command.into_iter().skip(1).collect::<Vec<_>>())
+                );
+            }
         }
     }
 

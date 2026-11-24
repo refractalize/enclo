@@ -16,3 +16,5 @@ pub mod state;
 
 pub mod wayland_security;
 pub mod desktop;
+
+pub mod volume_mapping;

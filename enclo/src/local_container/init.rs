@@ -147,9 +147,8 @@ impl LocalContainer {
             value["Config"]["Labels"]["io.enclo.config"] == revision,
             "container configuration changed; recreate before initializing it"
         );
-        if let Some(home) = self.plan_home(&config, Some(&value)).await? {
-            self.initialize_home(&config, &home, &value, false).await?;
-        }
+        let volumes = self.plan_instance_volumes(&config, Some(&value)).await?;
+        self.initialize_instance_volumes(&config, &volumes, &value).await?;
         self.initialize_container(&config, &value, rerun).await?;
         self.endpoint(&value)
     }

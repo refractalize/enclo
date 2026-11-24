@@ -2,7 +2,7 @@
 
 This is the migration design and guide to the SSH machine backend. Top-level
 compatibility commands and the installed daemon retain their original behavior.
-`host start/status/list/stop/restart/remove/recreate/home-init` use local Podman directly;
+`host start/status/list/stop/restart/remove/recreate/volume-init/home-init` use local Podman directly;
 `services` and `session` use OpenSSH. None of these new paths require host
 D-Bus, host systemd, or an installed enclo daemon for orchestration. Optional
 desktop services use a host compositor/session bus, and Podman uses its configured
@@ -592,6 +592,18 @@ After it reports `Services ready`, use other terminals for independent sessions:
 ./target/debug/enclo session --profile /path/to/connection.toml -- git status
 ```
 
+Use `--workdir` to choose the starting directory inside the target for this
+session, overriding `[session].workdir` in the connection profile:
+
+```sh
+enclo session work --workdir /workspace/my-project
+enclo session work --workdir "/workspace/my project" -- git status
+```
+
+The directory is interpreted on the target, not the host, and is passed literally
+without shell expansion. If it does not exist, the session fails before running
+the shell or command. Omitting the option preserves the profile's default.
+
 The profile uses your SSH host, user, identity, and jump-host settings. Authentication
 is noninteractive (keys or an available agent) and requires an already trusted
 host key. Enclo does not accept unknown keys or install credentials. Existing SSH
@@ -812,43 +824,93 @@ exercise restart, recreation, forwarding, and independent session lifetimes.
 Build and run binaries from the checkout; do not invoke installation scripts or
 `mise run install`.
 
-### Managed homes
+### Instance volumes and shared mappings
 
-Standalone `hosts/NAME.toml` can opt into a persistent home (the example
-configs enable this):
+Standalone `hosts/NAME.toml` declares private persistent storage using
+`[[instance_volumes]]`. Each host gets its own volume for each logical name;
+creating another host from the same configuration creates fresh storage, without
+copying the original host's contents. Restarting or recreating the same host
+reuses its existing volumes.
 
 ```toml
-[home]
-enabled = true
+[container]
+image = "localhost/dev-container:latest"
+# Explicit mappings are shared when the same configuration is reused.
+volumes = [
+  "/home/tim/projects:/projects",
+  "shared-build-cache:/cache",
+]
 
-[home.init]
+[ssh]
+user = "dev"
+
+[[instance_volumes]]
+name = "home"
+target = { home = true }
+owner = "ssh-user" # default: the configured SSH user
+
+[instance_volumes.init]
 command = "cp -an /etc/skel/. ."
 timeout_secs = 300
+
+[[instance_volumes]]
+name = "workspace"
+target = { path = "/workspace" }
+owner = "ssh-user"
+
+[instance_volumes.init]
+command = "mkdir -p src"
 ```
 
-The image must provide `getent` and an SSH account whose UID matches the host.
-Enclo discovers that account's home and GID from the image, creates a named Podman
-volume scoped to the config directory and machine name, and mounts it with
-`nocopy`. The home starts empty, with mode 0700 and the account's ownership;
-existing contents are never recursively chowned. Explicit mounts covering the
-home are rejected. Child mounts such as a workspace are allowed. Volume ownership
-labels are verified before use. `host status NAME` includes the volume name,
-path, UID and GID.
+Each target specifies exactly one of `home = true` or `path = "/absolute/path"`.
+Home destinations are looked up through `getent passwd` in the image, using the
+owner's actual home directory rather than constructing a path from their name.
+The owner defaults to `ssh-user`, or can name an existing image account such as
+`root`. The image must provide `getent`.
 
-Initialization runs as the SSH user, with HOME and working directory set to the
-managed home, before connection services are started. It has no connection secret
-or proxy environment. `.enclo-init/central` records successful completion. Home
-contents and this checkpoint survive stop, remove and recreate; removing a
-container never removes the managed home volume. Changing the config directory
-or machine name selects a different volume.
+Volumes start empty, with mode 0700 and the owner's UID/GID, and use `nocopy`.
+Existing contents are never recursively chowned. Names must be unique within a
+host; overlapping instance-volume destinations are rejected. Mapped volumes
+cannot cover an instance-volume destination, but explicit child mappings are
+allowed. Enclo verifies volume ownership labels before use. `host status NAME`
+includes `instance_volumes` with each logical name, Podman volume, path, UID and
+GID; the legacy `home` field remains available for the standard home volume.
 
-Editing the init script does not require recreation or automatically rerun it.
-Use `enclo host home-init NAME --rerun` on a running machine to apply it
-explicitly; without `--rerun`, a completed initialization is skipped. Failed or
-timed-out initialization stops the container (including existing sessions for a
-manual rerun) to terminate remaining init processes. Partial file changes remain;
-no success checkpoint is saved, and the next start retries. Scripts should
-therefore tolerate partial completion. The timeout defaults to 300 seconds.
+Initialization runs as the owner, with the working directory set to the volume
+destination and HOME set to the owner's actual home directory. It runs before
+connection services, without their secret or proxy environment. Each volume's
+`.enclo-init/central` records successful completion. Both contents and checkpoints
+survive stop, remove and recreate; removing a container never deletes its instance
+volumes. Changing the configuration directory, host name, or logical volume name
+selects different storage.
+
+Editing an initialization script does not require recreation or automatically
+rerun it. Apply it explicitly with:
+
+```sh
+enclo host volume-init dev workspace --rerun
+enclo host volume-init dev home --rerun
+```
+
+Without `--rerun`, completed initialization is skipped. Failed or timed-out
+initialization stops the container, including existing sessions during a manual
+rerun. Partial changes remain; no success checkpoint is saved, and the next
+start retries. Scripts must tolerate partial completion. The timeout defaults to
+300 seconds.
+
+Legacy `[home]` / `[home.init]` remains supported as an alias for an instance
+volume named `home`, with `target = { home = true }` and `owner = "ssh-user"`.
+Switching to this declaration preserves the existing volume, checkpoint, and
+container configuration fingerprint; no recreation is needed. Do not declare
+both forms. `host home-init NAME` remains a compatibility alias for
+`host volume-init NAME home`.
+
+Entries in `container.volumes` must include both an explicit source and
+destination: `SOURCE:/TARGET[:OPTIONS]`. Anonymous forms such as `"/data"`,
+missing destinations such as `"cache"`, and empty sources or destinations are
+rejected. Replace `"/data"` with an instance volume targeting `/data`, or use
+`"shared-data:/data"` to share a named volume. Existing anonymous volume data is
+not automatically migrated.
 
 Add `--managed-home` to the local-machine smoke test to check ownership,
 permissions, once-only initialization, explicit rerun, and persistence through

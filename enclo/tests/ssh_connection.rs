@@ -268,6 +268,33 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     assert!(f.shell(&["true"]).status.success());
     assert!(http_get(remote).ends_with("hello"));
     assert_eq!(f.shell(&["sh", "-c", "exit 23"]).status.code(), Some(23));
+    let workdir = f.root.join("project with spaces and 'quotes");
+    fs::create_dir(&workdir).unwrap();
+    let output = f
+        .cli("session")
+        .arg("--workdir")
+        .arg(&workdir)
+        .args(["--", "pwd"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        workdir.to_str().unwrap()
+    );
+    let missing = f
+        .cli("session")
+        .arg("--workdir")
+        .arg(f.root.join("missing-directory"))
+        .args(["--", "echo", "must not run"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
     for index in 0..2 {
         let marker = f.root.join(format!("session-{index}"));
         let script = format!("touch '{}'; sleep 20", marker.display());

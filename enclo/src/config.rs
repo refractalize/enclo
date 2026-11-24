@@ -46,7 +46,7 @@ pub struct ContainerConfig {
     pub post_start: Vec<crate::module::PostStartCmd>,
     /// Additional volume mounts in `host:container[:options]` format.
     /// Supports %h (home dir) and %t (XDG_RUNTIME_DIR) specifiers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "enclo::volume_mapping::deserialize")]
     pub volumes: Vec<String>,
     /// Command to run as PID 1 in the container.
     /// Defaults to a shell that exits cleanly on SIGTERM.
@@ -414,6 +414,16 @@ fn resolve_str(base: &std::path::Path, home: Option<&std::path::Path>, s: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_volumes_require_source_and_destination() {
+        for mapping in ["/data", "cache", ":/data", "cache:"] {
+            let config = format!("[container]\nimage='test'\nvolumes=[{mapping:?}]\n[modules]\n");
+            assert!(toml::from_str::<Config>(&config).is_err(), "{mapping}");
+        }
+        let config = "[container]\nimage='test'\nvolumes=['home:%h','/tmp/shared:/data:ro']\n[modules]\n";
+        assert!(toml::from_str::<Config>(config).is_ok());
+    }
 
     #[test]
     fn startup_timeout_default_and_override() {

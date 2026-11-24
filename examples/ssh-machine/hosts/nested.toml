@@ -6,8 +6,9 @@ image = "localhost/enclo-nested-test:latest"
 user = "developer"
 # host_port = 2222 # optional stable loopback port for exported SSH access
 
-[home]
-enabled = true
+[[instance_volumes]]
+name = "home"
+target = { home = true }
 
 [nested_podman]
 enabled = true

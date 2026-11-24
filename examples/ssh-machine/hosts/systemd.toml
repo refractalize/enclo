@@ -17,10 +17,11 @@ mask = [
 ]
 
 # Persistent, initially empty home owned by the image SSH user.
-[home]
-enabled = true
+[[instance_volumes]]
+name = "home"
+target = { home = true }
 
 # Optional: runs once successfully, before services are connected.
-# [home.init]
+# [instance_volumes.init]
 # command = "cp -an /etc/skel/. ."
 # timeout_secs = 300

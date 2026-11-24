@@ -34,6 +34,12 @@ root = Path(os.environ['FIXTURE'])
 a = sys.argv[1:]
 assert a.pop(0) == '--remote=false', a
 with (root/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
+def volume_file(name):
+    if name.startswith('enclo-home-') and name.endswith('-dev'): return root/'volume.json'
+    return root/('volume-'+name+'.json')
+def volume_data(name):
+    if name.startswith('enclo-home-') and name.endswith('-dev'): return root/'home'
+    return root/('data-'+name)
 p = root/'machine.json'
 v = json.loads(p.read_text()) if p.exists() else None
 if a[:2] == ['container','exists']: sys.exit(0 if v else 1)
@@ -41,7 +47,7 @@ if a[:2] == ['image','inspect']:
     if a[2] == 'missing:latest': sys.exit(125)
     print('{}')
 elif a[0] == 'volume':
-    vp=root/'volume.json'
+    vp=volume_file(a[-1])
     if a[1]=='exists': sys.exit(0 if vp.exists() else 1)
     if a[1]=='create':
         labels=dict(a[i+1].split('=',1) for i,x in enumerate(a) if x=='--label')
@@ -49,8 +55,9 @@ elif a[0] == 'volume':
     elif a[1]=='inspect': print('['+vp.read_text()+']')
 elif a[0]=='run' and '--rm' in a:
     assert '--network=none' in a
-    if '--entrypoint=getent' in a: print(f'dev:x:{os.getuid()}:{os.getgid()}::/home/dev:/bin/sh')
-    else: (root/'home').mkdir(exist_ok=True)
+    if '--entrypoint=getent' in a:
+        print('root:x:0:0::/root:/bin/sh' if a[-1]=='root' else f'dev:x:{os.getuid()}:{os.getgid()}::/home/dev:/bin/sh')
+    else: volume_data(a[a.index('--volume')+1].split(':')[0]).mkdir(exist_ok=True)
 elif a[0] == 'rm':
     assert '--volumes' not in a and '-v' not in a
     assert a[-1] == v['Id']
@@ -76,6 +83,10 @@ elif a[0] == 'run':
         home=json.loads(labels['io.enclo.home'])
         assert home['volume']+':'+home['path']+':nocopy' in a
         v['Mounts'].append({'Type':'volume','Name':home['volume'],'Destination':home['path']})
+    for mount in json.loads(labels.get('io.enclo.instance-volumes','[]')):
+        assert mount['volume']+':'+mount['path']+':nocopy' in a
+        if not any(m.get('Name')==mount['volume'] for m in v['Mounts']):
+            v['Mounts'].append({'Type':'volume','Name':mount['volume'],'Destination':mount['path']})
     p.write_text(json.dumps(v)); print('abc123')
 elif a[0] in ['start','stop']:
     v['State']['Running'] = a[0] == 'start'
@@ -94,9 +105,11 @@ elif a[0] == 'exec':
         assert '--workdir' in a and a[a.index('--workdir')+1]=='/'
         (root/'hook-user').write_text(a[a.index('--user')+1])
         sys.exit(subprocess.run(a[a.index('sh'):],cwd=work).returncode)
-    elif 'enclo-home-init' in a:
-        assert '--workdir' in a and 'HOME=/home/dev' in a
-        sys.exit(subprocess.run(a[a.index('sh'):], cwd=root/'home').returncode)
+    elif 'enclo-volume-init' in a:
+        assert '--workdir' in a
+        dest=a[a.index('--workdir')+1]
+        mount=next(m for m in v['Mounts'] if m['Destination']==dest)
+        sys.exit(subprocess.run(a[a.index('sh'):], cwd=volume_data(mount['Name'])).returncode)
     elif 'is-system-running' in a: print('running')
     elif 'python3' in a:
         assert 'cap_setuid=ep' in a[a.index('-c')+1]
@@ -1039,5 +1052,198 @@ fn invalid_hostnames_are_rejected_before_podman() {
         fs::write(&path, format!("[container]\nimage='fixture:latest'\nhostname={}\n[ssh]\nuser='dev'\n", serde_json::to_string(name).unwrap())).unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success());
         assert!(!f.dir.join("calls").exists());
+    }
+}
+
+#[test]
+fn instance_volumes_are_private_persistent_and_initialized_independently() {
+    let f = Fixture::new();
+    let config = r#"
+[container]
+image = "fixture:latest"
+volumes = ["shared-cache:/cache", "/tmp/shared-projects:/projects"]
+[ssh]
+user = "dev"
+[[instance_volumes]]
+name = "home"
+target = { home = true }
+[instance_volumes.init]
+command = "echo home >> count"
+[[instance_volumes]]
+name = "workspace"
+target = { path = "/workspace" }
+owner = "root"
+[instance_volumes.init]
+command = "echo workspace >> count"
+"#;
+    fs::write(f.dir.join("config/hosts/dev.toml"), config).unwrap();
+    let first = f.ok(&["host", "start", "dev"]);
+    let volumes = first["instance_volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(volumes[0]["path"], "/home/dev");
+    assert_eq!(volumes[1]["path"], "/workspace");
+    assert_eq!(volumes[1]["uid"], 0);
+    let workspace = volumes[1]["volume"].as_str().unwrap();
+    let count = f.dir.join(format!("data-{workspace}/count"));
+    assert_eq!(fs::read_to_string(&count).unwrap(), "workspace\n");
+    f.ok(&["host", "start", "dev"]);
+    let recreated = f.ok(&["host", "recreate", "dev", "--force"]);
+    assert_eq!(first["instance_volumes"], recreated["instance_volumes"]);
+    assert_ne!(first["container_id"], recreated["container_id"]);
+    assert_eq!(fs::read_to_string(&count).unwrap(), "workspace
+");
+    f.ok(&["host", "volume-init", "dev", "workspace", "--rerun"]);
+    assert_eq!(fs::read_to_string(&count).unwrap(), "workspace
+workspace
+");
+    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "home
+");
+    // A new host using the same declaration gets new volumes, not copied data.
+    f.ok(&["host", "remove", "dev", "--force"]);
+    fs::write(f.dir.join("config/hosts/other.toml"), config).unwrap();
+    let other = f.ok(&["host", "start", "other"]);
+    for (original, new) in volumes.iter().zip(other["instance_volumes"].as_array().unwrap()) {
+        assert_ne!(original["volume"], new["volume"]);
+    }
+    let other_workspace = other["instance_volumes"][1]["volume"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(f.dir.join(format!("data-{other_workspace}/count"))).unwrap(), "workspace
+");
+    let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
+    assert!(calls.contains("shared-cache:/cache"));
+    assert!(calls.contains("/tmp/shared-projects:/projects"));
+    assert!(!calls.contains("--volumes"));
+}
+
+#[test]
+fn home_declaration_migrates_without_recreation_or_reinitialization() {
+    let f = Fixture::new();
+    let path = f.dir.join("config/hosts/dev.toml");
+    let base = "[container]
+image='fixture:latest'
+[ssh]
+user='dev'
+";
+    fs::write(&path, format!("{base}[home]
+enabled=true
+[home.init]
+command='echo once >> count'
+")).unwrap();
+    let old = f.ok(&["host", "start", "dev"]);
+    // Simulate a container created before instance-volume metadata existed.
+    let machine_path = f.dir.join("machine.json");
+    let mut machine: serde_json::Value = serde_json::from_slice(&fs::read(&machine_path).unwrap()).unwrap();
+    machine["Config"]["Labels"].as_object_mut().unwrap().remove("io.enclo.instance-volumes");
+    fs::write(&machine_path, serde_json::to_vec(&machine).unwrap()).unwrap();
+    fs::write(&path, format!("{base}[[instance_volumes]]
+name='home'
+target={{home=true}}
+[instance_volumes.init]
+command='echo once >> count'
+")).unwrap();
+    let migrated = f.ok(&["host", "start", "dev"]);
+    assert_eq!(old["container_id"], migrated["container_id"]);
+    assert_eq!(old["home"], migrated["home"]);
+    assert_eq!(old["instance_volumes"], migrated["instance_volumes"]);
+    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "once
+");
+    let recreated = f.ok(&["host", "recreate", "dev", "--force"]);
+    assert_eq!(old["home"], recreated["home"]);
+    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "once
+");
+}
+
+#[test]
+fn volume_declarations_reject_ambiguous_mappings_and_duplicate_names_before_podman() {
+    for mapping in ["/data", "cache", ":/data", "cache:", "cache:relative", "cache:/data:", "cache:/data:rw:extra"] {
+        let f = Fixture::new();
+        fs::write(f.dir.join("config/hosts/dev.toml"),
+            format!("[container]
+image='fixture:latest'
+volumes=[{mapping:?}]
+[ssh]
+user='dev'
+")).unwrap();
+        assert!(!f.run(&["host", "start", "dev"]).status.success(), "{mapping}");
+        assert!(!f.dir.join("calls").exists(), "{mapping}");
+    }
+    for declarations in [
+        "[[instance_volumes]]
+name='data'
+target={path='/data'}
+[[instance_volumes]]
+name='data'
+target={path='/other'}",
+        "[home]
+enabled=true
+[[instance_volumes]]
+name='home'
+target={home=true}",
+        "[[instance_volumes]]
+name='data'
+target={home=false}",
+        "[[instance_volumes]]
+name='data'
+target={home=true,path='/data'}",
+        "[[instance_volumes]]
+name='../data'
+target={path='/data'}",
+        "[[instance_volumes]]
+name='data'
+target={path='/data/../etc'}",
+    ] {
+        let f = Fixture::new();
+        fs::write(f.dir.join("config/hosts/dev.toml"),
+            format!("[container]
+image='fixture:latest'
+[ssh]
+user='dev'
+{declarations}
+")).unwrap();
+        assert!(!f.run(&["host", "start", "dev"]).status.success(), "{declarations}");
+        assert!(!f.dir.join("calls").exists(), "{declarations}");
+    }
+}
+
+#[test]
+fn instance_volume_failure_retries_and_destination_conflicts_are_rejected() {
+    let f = Fixture::new();
+    let path = f.dir.join("config/hosts/dev.toml");
+    let config = "[container]
+image='fixture:latest'
+[ssh]
+user='dev'
+[[instance_volumes]]
+name='data'
+target={path='/data'}
+[instance_volumes.init]
+command='echo partial >> count; exit 42'
+";
+    fs::write(&path, config).unwrap();
+    assert!(!f.run(&["host", "start", "dev"]).status.success());
+    let stopped = f.ok(&["host", "status", "dev"]);
+    assert_eq!(stopped["running"], false);
+    let volume = stopped["instance_volumes"][0]["volume"].as_str().unwrap();
+    let data = f.dir.join(format!("data-{volume}"));
+    assert!(!data.join(".enclo-init/central").exists());
+    fs::write(&path, config.replace("echo partial >> count; exit 42", "echo success >> count")).unwrap();
+    f.ok(&["host", "start", "dev"]);
+    assert_eq!(fs::read_to_string(data.join("count")).unwrap(), "partial
+success
+");
+
+    for extra in [
+        "[[instance_volumes]]
+name='other'
+target={path='/data'}",
+        "[[instance_volumes]]
+name='other'
+target={path='/data/nested'}",
+    ] {
+        let f = Fixture::new();
+        fs::write(f.dir.join("config/hosts/dev.toml"), format!("{config}
+{extra}
+")).unwrap();
+        assert!(!f.run(&["host", "start", "dev"]).status.success());
+        assert!(!f.dir.join("machine.json").exists());
     }
 }
