@@ -419,7 +419,48 @@ fn container_services_and_sessions_use_real_ssh() {
         fixture.ok(&["services", "status", "work"])["transport_ready"],
         true
     );
+    // Restore every running connection, including a profile outside config/.
+    let external = fixture.dir.join("external.toml");
+    fs::write(&external, "[target]\nhost='dev'\n").unwrap();
+    let external_str = external.to_str().unwrap();
+    fixture.ok(&["services", "--profile", external_str, "start"]);
+    let _external_stop = Stop(fixture.command(&["services", "--profile", external_str, "stop"]));
+    fs::write(
+        fixture.dir.join("config/connections/inactive.toml"),
+        "[target]\nhost='dev'\n",
+    )
+    .unwrap();
+    let before = fixture.ok(&["services", "status", "work"]);
+    fixture.ok(&["host", "restart", "dev"]);
+    let restarted = fixture.ok(&["services", "status", "work"]);
+    assert_eq!(restarted["transport_ready"], true);
+    assert_ne!(before["supervisor_pid"], restarted["supervisor_pid"]);
+    assert_eq!(
+        fixture.ok(&["services", "--profile", external_str, "status"])["transport_ready"],
+        true
+    );
+    assert_eq!(
+        fixture.ok(&["services", "status", "inactive"])["supervisor_running"],
+        false
+    );
+    // Refusing recreation must leave service supervisors untouched.
+    assert!(!fixture.run(&["host", "recreate", "dev"]).status.success());
+    assert_eq!(
+        fixture.ok(&["services", "status", "work"])["supervisor_pid"],
+        restarted["supervisor_pid"]
+    );
     fixture.ok(&["host", "recreate", "dev", "--force"]);
+    let recreated = fixture.ok(&["services", "status", "work"]);
+    assert_eq!(recreated["transport_ready"], true);
+    assert_ne!(recreated["supervisor_pid"], restarted["supervisor_pid"]);
+    assert_eq!(
+        fixture.ok(&["services", "--profile", external_str, "status"])["target"],
+        "enclo-abc124"
+    );
+    assert_eq!(
+        fixture.ok(&["services", "status", "inactive"])["supervisor_running"],
+        false
+    );
     let result = fixture.run(&["session", "work", "--", "true"]);
     assert!(
         result.status.success(),
@@ -817,7 +858,7 @@ fn nested_podman_supports_unmanaged_homes() {
 fn nested_podman_rejects_root_account_and_stops_machine() {
     let f = Fixture::new();
     fs::write(f.dir.join("config/hosts/dev.toml"),
-        "[container]\nimage='fixture:latest'\n[ssh]\nuser='root'\n[nested_podman]\nenabled=true\n"
+        "[container]\nimage='fixture:latest'\n[ssh]\nuser='root'\n[nested_podman]\nenabled=true\n",
     ).unwrap();
     let result = f.run(&["host", "start", "dev"]);
     assert!(!result.status.success());
@@ -1016,7 +1057,8 @@ fn container_init_failure_and_timeout_stop_machine_and_are_retryable() {
 
 #[test]
 fn container_init_rejects_invalid_configuration() {
-    for options in ["timeout_secs=0", "user='--root'", "command=\"bad\\u0000command\""] {
+    for options in ["timeout_secs=0", "user='--root'", "command=\"bad\\u0000command\"",
+    ] {
         let f = Fixture::new();
         fs::write(f.dir.join("config/hosts/dev.toml"), format!("[container]\nimage='fixture:latest'\n[container.init]\n{options}\n[ssh]\nuser='dev'\n")).unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success());
@@ -1031,8 +1073,14 @@ fn hostname_is_passed_to_podman_and_changes_require_recreation() {
     let original = fs::read_to_string(&path).unwrap();
     f.ok(&["host", "start", "dev"]);
     let initial_calls = fs::read_to_string(f.dir.join("calls")).unwrap();
-    assert!(!initial_calls.contains("--hostname"));
-    fs::write(&path, original.replace("[container]", "[container]\nhostname='forbes'")).unwrap();
+    let initial: Vec<Vec<String>> = initial_calls.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let run = initial.iter().find(|args| args[0] == "run").unwrap();
+    let hostname = &run[run.iter().position(|arg| arg == "--hostname").unwrap() + 1];
+    assert!(hostname.starts_with("enclo-"));
+    assert!(hostname.ends_with("-dev"));
+    assert!(hostname.len() <= 63);
+    fs::write(&path, original.replace("[container]", "[container]\nhostname='forbes'"),
+    ).unwrap();
     let changed = f.run(&["host", "start", "dev"]);
     assert!(!changed.status.success());
     assert!(String::from_utf8_lossy(&changed.stderr).contains("configuration changed"));
@@ -1046,10 +1094,12 @@ fn hostname_is_passed_to_podman_and_changes_require_recreation() {
 
 #[test]
 fn invalid_hostnames_are_rejected_before_podman() {
-    for name in ["", "-bad", "bad-", "two words", "a..b", "a/b", "forbes\nother", "é", &"a".repeat(65)] {
+    for name in ["", "-bad", "bad-", "two words", "a..b", "a/b", "forbes\nother", "é", &"a".repeat(65),
+    ] {
         let f = Fixture::new();
         let path = f.dir.join("config/hosts/dev.toml");
-        fs::write(&path, format!("[container]\nimage='fixture:latest'\nhostname={}\n[ssh]\nuser='dev'\n", serde_json::to_string(name).unwrap())).unwrap();
+        fs::write(&path, format!("[container]\nimage='fixture:latest'\nhostname={}\n[ssh]\nuser='dev'\n", serde_json::to_string(name).unwrap()),
+        ).unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success());
         assert!(!f.dir.join("calls").exists());
     }
@@ -1127,7 +1177,8 @@ user='dev'
 enabled=true
 [home.init]
 command='echo once >> count'
-")).unwrap();
+"),
+    ).unwrap();
     let old = f.ok(&["host", "start", "dev"]);
     // Simulate a container created before instance-volume metadata existed.
     let machine_path = f.dir.join("machine.json");
@@ -1139,7 +1190,8 @@ name='home'
 target={{home=true}}
 [instance_volumes.init]
 command='echo once >> count'
-")).unwrap();
+"),
+    ).unwrap();
     let migrated = f.ok(&["host", "start", "dev"]);
     assert_eq!(old["container_id"], migrated["container_id"]);
     assert_eq!(old["home"], migrated["home"]);
@@ -1154,7 +1206,8 @@ command='echo once >> count'
 
 #[test]
 fn volume_declarations_reject_ambiguous_mappings_and_duplicate_names_before_podman() {
-    for mapping in ["/data", "cache", ":/data", "cache:", "cache:relative", "cache:/data:", "cache:/data:rw:extra"] {
+    for mapping in ["/data", "cache", ":/data", "cache:", "cache:relative", "cache:/data:", "cache:/data:rw:extra",
+    ] {
         let f = Fixture::new();
         fs::write(f.dir.join("config/hosts/dev.toml"),
             format!("[container]
@@ -1162,7 +1215,8 @@ image='fixture:latest'
 volumes=[{mapping:?}]
 [ssh]
 user='dev'
-")).unwrap();
+"),
+        ).unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success(), "{mapping}");
         assert!(!f.dir.join("calls").exists(), "{mapping}");
     }
@@ -1198,7 +1252,8 @@ image='fixture:latest'
 [ssh]
 user='dev'
 {declarations}
-")).unwrap();
+"),
+        ).unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success(), "{declarations}");
         assert!(!f.dir.join("calls").exists(), "{declarations}");
     }
@@ -1225,7 +1280,8 @@ command='echo partial >> count; exit 42'
     let volume = stopped["instance_volumes"][0]["volume"].as_str().unwrap();
     let data = f.dir.join(format!("data-{volume}"));
     assert!(!data.join(".enclo-init/central").exists());
-    fs::write(&path, config.replace("echo partial >> count; exit 42", "echo success >> count")).unwrap();
+    fs::write(&path, config.replace("echo partial >> count; exit 42", "echo success >> count"),
+    ).unwrap();
     f.ok(&["host", "start", "dev"]);
     assert_eq!(fs::read_to_string(data.join("count")).unwrap(), "partial
 success
@@ -1242,7 +1298,8 @@ target={path='/data/nested'}",
         let f = Fixture::new();
         fs::write(f.dir.join("config/hosts/dev.toml"), format!("{config}
 {extra}
-")).unwrap();
+"),
+        ).unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success());
         assert!(!f.dir.join("machine.json").exists());
     }

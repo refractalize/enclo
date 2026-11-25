@@ -12,6 +12,7 @@ use tokio::{
 #[derive(Serialize)]
 pub struct Status {
     pub supervisor_running: bool,
+    pub supervisor_pid: Option<u32>,
     pub transport_ready: bool,
     pub profile: PathBuf,
     pub loaded_revision: Option<String>,
@@ -68,6 +69,7 @@ impl ListenerGuard {
 fn stopped(path: &Path) -> Status {
     Status {
         supervisor_running: false,
+        supervisor_pid: None,
         transport_ready: false,
         profile: path.to_path_buf(),
         loaded_revision: None,
@@ -157,6 +159,7 @@ async fn send(stream: &mut UnixStream, result: Result<Status>) -> Result<()> {
 fn snapshot(path: &Path, services: &SshServices, error: &Option<String>) -> Result<Status> {
     Ok(Status {
         supervisor_running: true,
+        supervisor_pid: Some(std::process::id()),
         transport_ready: services.child.is_some() && services.runtime.dir.join("ready").is_file(),
         profile: path.to_path_buf(),
         loaded_revision: Some(profile_revision(&services.profile)?),

@@ -1,5 +1,6 @@
 //! Local Podman machines. No host systemd, D-Bus, or persistent enclo daemon.
 mod features;
+mod hostname;
 mod init;
 pub mod instance_volumes;
 mod ssh_export;
@@ -391,9 +392,11 @@ impl LocalContainer {
             if !volumes.is_empty() {
                 cmd.arg("--label").arg(format!("io.enclo.instance-volumes={}", serde_json::to_string(&volumes)?));
             }
-            if let Some(hostname) = &config.container.hostname {
-                cmd.arg("--hostname").arg(hostname);
-            }
+            let hostname = match &config.container.hostname {
+                Some(hostname) => hostname.clone(),
+                None => hostname::default_for(&self.name)?,
+            };
+            cmd.arg("--hostname").arg(hostname);
             if config.systemd.enabled {
                 cmd.arg("--systemd=always");
             } else {

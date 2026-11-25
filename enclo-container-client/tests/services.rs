@@ -17,6 +17,14 @@ fn install(
     name: &str,
     generation: &std::path::Path,
 ) -> std::process::Output {
+    install_skills(home, name, generation, &[])
+}
+fn install_skills(
+    home: &std::path::Path,
+    name: &str,
+    generation: &std::path::Path,
+    directories: &[&str],
+) -> std::process::Output {
     let mut child = command(home)
         .args(["service-install", name])
         .stdin(Stdio::piped())
@@ -24,7 +32,7 @@ fn install(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let settings = serde_json::json!({"generation":generation,"env":{"ENCLO_PROXY":format!("http://fixture-{name}@127.0.0.1:18080")}});
+    let settings = serde_json::json!({"generation":generation,"env":{"ENCLO_PROXY":format!("http://fixture-{name}@127.0.0.1:18080")}, "skill_directories": directories});
     child
         .stdin
         .take()
@@ -32,6 +40,176 @@ fn install(
         .write_all(settings.to_string().as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+fn generation() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("enclo-svc.")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+fn remove(home: &std::path::Path, name: &str, generation: &std::path::Path) {
+    let result = command(home)
+        .args(["service-remove", name])
+        .arg(generation)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn skills_follow_configuration_and_shared_generation_ownership() {
+    let home = tempfile::tempdir().unwrap();
+    let a = generation();
+    let b = generation();
+    let agents = home.path().join(".agents/skills/enclo/SKILL.md");
+    let claude = home.path().join(".claude/skills/enclo/SKILL.md");
+    let result = install_skills(
+        home.path(),
+        "work",
+        a.path(),
+        &[".agents/skills", ".claude/skills"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(&agents).unwrap(), fs::read(&claude).unwrap());
+    assert!(!fs::read_to_string(&agents)
+        .unwrap()
+        .contains("fixture-work"));
+    assert!(
+        install_skills(home.path(), "other", b.path(), &[".agents/skills"])
+            .status
+            .success()
+    );
+    // Reinstall is idempotent; removing a destination reconciles just that path.
+    assert!(
+        install_skills(home.path(), "work", a.path(), &[".agents/skills"])
+            .status
+            .success()
+    );
+    assert!(!claude.exists());
+    remove(home.path(), "work", b.path());
+    assert!(agents.exists());
+    remove(home.path(), "work", a.path());
+    assert!(
+        agents.exists(),
+        "another connection still needs the shared skill"
+    );
+    // Removing the skill configuration from the final owner removes the file.
+    assert!(install(home.path(), "other", b.path()).status.success());
+    assert!(!agents.exists());
+    assert!(
+        install_skills(home.path(), "other", b.path(), &[".claude/skills"])
+            .status
+            .success()
+    );
+    remove(home.path(), "other", b.path());
+    assert!(!claude.exists());
+}
+
+#[test]
+fn skills_preserve_unmanaged_edited_and_symlinked_files() {
+    let home = tempfile::tempdir().unwrap();
+    let a = generation();
+    let skill = home.path().join(".claude/skills/enclo/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "personal instructions").unwrap();
+    assert!(!install_skills(
+        home.path(),
+        "work",
+        a.path(),
+        &[".agents/skills", ".claude/skills"]
+    )
+    .status
+    .success());
+    assert!(!home.path().join(".agents/skills/enclo/SKILL.md").exists());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "personal instructions");
+    fs::remove_file(&skill).unwrap();
+    assert!(
+        install_skills(home.path(), "work", a.path(), &[".claude/skills"])
+            .status
+            .success()
+    );
+    fs::write(&skill, "edited instructions").unwrap();
+    assert!(
+        !install_skills(home.path(), "work", a.path(), &[".claude/skills"])
+            .status
+            .success()
+    );
+    remove(home.path(), "work", a.path());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "edited instructions");
+    fs::remove_file(&skill).unwrap();
+    let external = home.path().join("personal.md");
+    fs::write(&external, "keep").unwrap();
+    std::os::unix::fs::symlink(&external, &skill).unwrap();
+    assert!(
+        !install_skills(home.path(), "work", a.path(), &[".claude/skills"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&external).unwrap(), "keep");
+    assert!(
+        !install_skills(home.path(), "work", a.path(), &["../outside"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn removing_one_connection_does_not_rewrite_another_connections_edited_skill() {
+    let home = tempfile::tempdir().unwrap();
+    let a = generation();
+    let b = generation();
+    for (name, generation) in [("work", a.path()), ("other", b.path())] {
+        assert!(
+            install_skills(home.path(), name, generation, &[".agents/skills"])
+                .status
+                .success()
+        );
+    }
+    let skill = home.path().join(".agents/skills/enclo/SKILL.md");
+    fs::write(&skill, "personal edit").unwrap();
+    remove(home.path(), "work", a.path());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "personal edit");
+    remove(home.path(), "other", b.path());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "personal edit");
+}
+
+#[test]
+fn skills_restore_missing_files_and_upgrade_owned_content() {
+    let home = tempfile::tempdir().unwrap();
+    let a = generation();
+    let directories = &[".agents/skills"];
+    assert!(install_skills(home.path(), "work", a.path(), directories)
+        .status
+        .success());
+    let skill = home.path().join(".agents/skills/enclo/SKILL.md");
+    let expected = fs::read(&skill).unwrap();
+    let manifest = home.path().join(".local/state/enclo/installed-skills.json");
+    fs::write(&skill, "previous release").unwrap();
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({".agents/skills": "previous release"})).unwrap(),
+    )
+    .unwrap();
+    assert!(install_skills(home.path(), "work", a.path(), directories)
+        .status
+        .success());
+    assert_eq!(fs::read(&skill).unwrap(), expected);
+    fs::remove_file(&skill).unwrap();
+    assert!(install_skills(home.path(), "work", a.path(), directories)
+        .status
+        .success());
+    assert_eq!(fs::read(&skill).unwrap(), expected);
+    fs::remove_file(&skill).unwrap();
+    remove(home.path(), "work", a.path());
 }
 #[test]
 fn installed_client_discovers_selects_refreshes_and_withdraws_settings() {

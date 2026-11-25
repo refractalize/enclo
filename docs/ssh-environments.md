@@ -179,7 +179,15 @@ Container names and ownership labels include a hash of the canonical config
 root, keeping test configurations separate from the installed environment.
 Set `[container] hostname = "forbes"` to choose the hostname visible inside the
 container. Enclo passes it to Podman at creation; no privileged mode is needed.
-Omitting it keeps Podman's default. Hostnames accept ASCII letters, digits,
+Omitting it uses `enclo-<machine>-<host-config>`, for example `enclo-oak-dev`
+or `enclo-oak-default`. The machine component comes from the local kernel's
+short hostname (before the first dot); the final component is the host profile
+name, not the connection name. Generated names are lowercase, replace non-ASCII
+alphanumeric characters with hyphens, trim boundary hyphens, and shorten the
+machine component if necessary to fit a 63-character label. An empty machine
+component falls back to `host`. This default is resolved at creation: existing
+containers retain their hostname until recreated, including after a host rename.
+Explicit hostnames accept ASCII letters, digits,
 internal hyphens and dot-separated labels, up to 64 characters in total (63 per
 label). This does not change the connection name, Podman name, or exported SSH
 alias. Changing it requires recreation.
@@ -362,6 +370,59 @@ Stopping services withdraws their settings but leaves the installed client.
 Updates are atomic, and installation refuses to overwrite an unmanaged existing
 `~/.local/bin/enclo`. Generation-specific sockets and CA bundles remain in private
 temporary directories; the stable settings file points to the current generation.
+
+### Agent skill installation
+
+To teach agents running on the target how to access authenticated resources,
+enable the bundled skill in the connection profile:
+
+```toml
+[services.agent_skills]
+enabled = true
+agents = ["agents", "claude"] # default destinations when enabled
+```
+
+This requires `[services.secrets].client_binary`, built from a version supporting
+skill installation. It works for both containers and ordinary SSH hosts. The
+names select directories in the target user's home, not installed executables:
+
+| Destination | Installed file |
+|---|---|
+| `agents` | `~/.agents/skills/enclo/SKILL.md` |
+| `claude` | `~/.claude/skills/enclo/SKILL.md` |
+| `cline` | `~/.cline/skills/enclo/SKILL.md` |
+
+`agents` is the shared discovery directory supported by current Codex, Gemini
+CLI, Copilot CLI, OpenCode, and Cursor versions. Only the destination files are
+managed; Enclo does not change `AGENTS.md`, `CLAUDE.md`, agent settings, or project
+files. Discovery and refresh behavior depend on the runner/version; restart the
+agent if a newly installed skill is not visible. An IDE agent running locally
+against remote files may need its skill installed locally instead.
+
+The skill's description covers private GitHub repositories, authenticated HTTP
+requests, and AWS account access. Public GitHub downloads can run directly.
+The instructions explain HTTPS proxy authentication, scoped secret injection,
+and AWS `credential_process`. Credentials and temporary endpoints are never
+embedded in the skill; the client resolves active connection settings at use.
+
+Services setup installs the skill before reporting readiness. Reload/restart
+refreshes it; disabling or removing `[services.agent_skills]` followed by reload
+withdraws it. Stopping services also withdraws the skill unless another published
+connection for the same target user still requests that destination. Recreating
+a container reinstalls it when services start again. Multiple connections share
+one skill per destination; old generations cannot remove a newer owner's skill.
+
+Enclo records ownership and the previously installed content in
+`~/.local/state/enclo/installed-skills.json`. Updates refuse to overwrite
+unmanaged or edited skills. Removal preserves edited/replaced files and unrelated
+files in the skill directory. Installation uses atomic file replacement under
+the existing per-user installation lock.
+
+Stop services before deleting a connection profile entirely. Deleting a local
+TOML file alone does not trigger remote cleanup. As with service settings, remote
+cleanup needs a reachable target; abrupt crashes or lost SSH access can leave
+published skills/settings behind. Skill installation does not change credential
+policy or authorize access to additional resources.
 
 For AWS credentials, the installed client also provides
 `enclo aws-credentials PROFILE`. It requests `AWS_CREDENTIALS?profile=PROFILE`
@@ -574,6 +635,32 @@ existing supervisor; use `services status` or `services reload` instead.
 ./target/debug/enclo services status work
 ./target/debug/enclo services stop work
 ```
+
+To replace a running supervisor with the current Enclo executable:
+
+```sh
+enclo services restart work
+enclo services restart --profile /path/to/work.toml --timeout-secs 900
+```
+
+`restart` validates the connection profile, stops the old supervisor, waits for
+its ownership lock to be released, and starts a fresh detached supervisor. It also
+starts services if they are stopped. The container and independent shell sessions
+remain running; forwards and secrets/proxy services briefly disconnect. Unlike
+`reload`, this picks up an updated Enclo binary. `--timeout-secs` bounds the new
+supervisor's startup. Status includes `supervisor_pid` to identify its process.
+
+`host restart NAME` and `host recreate NAME` automatically stop and restore all
+running service supervisors targeting that container in the selected runtime
+directory. Discovery uses live supervisor metadata, including explicit profiles
+outside the configuration directory; inactive connections are not started.
+The commands wait for restored services to become ready. Existing session/force
+checks still apply before stopping services. A failed container operation leaves
+services stopped; if service restoration fails, the error reports that the
+container is running and identifies the affected profiles. Other service
+restorations are still attempted. Supervisors in other runtime directories are
+outside this operation's scope; select the same `--runtime-dir` used to start
+them.
 
 The startup timeout defaults to 600 seconds. Startup errors are returned to the
 caller with a log path. Timeout or interruption terminates the new supervisor

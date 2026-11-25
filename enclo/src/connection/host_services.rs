@@ -8,6 +8,66 @@ use tokio::io::AsyncWriteExt;
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub secrets: Option<SecretsConfig>,
+    #[serde(default)]
+    pub agent_skills: AgentSkillsConfig,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSkillsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_agents")]
+    pub agents: Vec<SkillAgent>,
+}
+impl Default for AgentSkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            agents: default_agents(),
+        }
+    }
+}
+fn default_agents() -> Vec<SkillAgent> {
+    vec![SkillAgent::Agents, SkillAgent::Claude]
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillAgent {
+    Agents,
+    Claude,
+    Cline,
+}
+impl AgentSkillsConfig {
+    fn directories(&self) -> Vec<&'static str> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.agents
+            .iter()
+            .map(|agent| match agent {
+                SkillAgent::Claude => ".claude/skills",
+                SkillAgent::Cline => ".cline/skills",
+                SkillAgent::Agents => ".agents/skills",
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn destinations_default_to_shared_agents_and_claude_and_are_deduplicated() {
+        assert!(AgentSkillsConfig::default().directories().is_empty());
+        let enabled: AgentSkillsConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(enabled.directories(), [".agents/skills", ".claude/skills"]);
+        let selected: AgentSkillsConfig =
+            toml::from_str("enabled = true\nagents = ['agents', 'cline', 'agents']").unwrap();
+        assert_eq!(selected.directories(), [".agents/skills", ".cline/skills"]);
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -362,7 +422,13 @@ impl HostServices {
                 .remote
                 .as_ref()
                 .context("remote services not prepared")?;
-            let settings = serde_json::json!({"generation":dir, "env":self.settings});
+            let mut settings = serde_json::json!({"generation":dir, "env":self.settings});
+            // Preserve the old wire format for clients without skill support.
+            // New clients treat an omitted field as withdrawal of this feature.
+            if profile.services.agent_skills.enabled {
+                settings["skill_directories"] =
+                    serde_json::to_value(profile.services.agent_skills.directories())?;
+            }
             remote(
                 profile,
                 &format!(
@@ -398,7 +464,7 @@ impl HostServices {
         self.password = None;
         if let Some(dir) = self.remote.take() {
             if self.prepared.config.client_binary.is_some() {
-                let _ = remote(
+                if let Err(error) = remote(
                     profile,
                     &format!(
                         "'{dir}/bin/enclo' service-remove {} {}",
@@ -407,7 +473,10 @@ impl HostServices {
                     ),
                     &[],
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(%error, "could not withdraw remote service settings and agent skills");
+                }
             }
             // Only remove the private mktemp directory created by this instance.
             let _ = tokio::time::timeout(

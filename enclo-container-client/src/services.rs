@@ -17,6 +17,8 @@ use std::{
 pub struct Settings {
     pub generation: PathBuf,
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_directories: Vec<String>,
 }
 fn name_ok(name: &str) -> bool {
     !name.is_empty()
@@ -65,6 +67,12 @@ fn read(path: &Path) -> Result<Settings> {
     Ok(settings)
 }
 fn validate(settings: &Settings) -> Result<()> {
+    for directory in &settings.skill_directories {
+        ensure!(
+            [".agents/skills", ".claude/skills", ".cline/skills"].contains(&directory.as_str()),
+            "invalid agent skill directory"
+        );
+    }
     let generation = settings
         .generation
         .to_str()
@@ -168,6 +176,7 @@ pub fn install(name: &str, settings: Settings) -> Result<()> {
     }
     atomic(&binary, &fs::read(std::env::current_exe()?)?, 0o700)?;
     atomic(&marker, b"enclo-container-client\n", 0o600)?;
+    skills::reconcile(&home, &root, name, Some(&settings))?;
     atomic(&path, &serde_json::to_vec(&settings)?, 0o600)?;
     Ok(())
 }
@@ -181,10 +190,13 @@ pub fn remove(name: &str, generation: &Path) -> Result<()> {
     let _lock = lock(&root.join("install.lock"))?;
     let path = root.join("connections").join(name).join("active.json");
     if path.exists() && read(&path)?.generation == generation {
+        skills::reconcile(&home()?, &root, name, None)?;
         fs::remove_file(path)?;
     }
     Ok(())
 }
+
+mod skills;
 pub fn load(selected: Option<&str>) -> Result<()> {
     let selected = selected
         .map(str::to_owned)

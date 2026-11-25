@@ -216,28 +216,43 @@ struct ConnectionName {
 #[derive(Subcommand)]
 enum HostAction {
     /// Initialize a container instance; --rerun explicitly reapplies the script
-    Init { name: String, #[arg(long)] rerun: bool },
+    Init { name: String, #[arg(long)] rerun: bool,
+    },
     /// Export SSH settings, or add/update a managed entry in ~/.ssh/config
-    Export { name: String, #[arg(long)] ssh_alias: Option<String>, #[arg(long)] add: bool },
+    Export { name: String, #[arg(long)] ssh_alias: Option<String>, #[arg(long)] add: bool,
+    },
     /// Initialize a managed home; --rerun explicitly reapplies the configured script
-    HomeInit { name: String, #[arg(long)] rerun: bool },
+    HomeInit { name: String, #[arg(long)] rerun: bool,
+    },
     /// Initialize an instance volume; --rerun explicitly reapplies its script
-    VolumeInit { name: String, volume: String, #[arg(long)] rerun: bool },
+    VolumeInit { name: String, volume: String, #[arg(long)] rerun: bool,
+    },
     Start(ConnectionName),
     Status(ConnectionName),
     List,
-    Stop { name: Option<String>, #[arg(long)] force: bool },
-    Restart { name: Option<String>, #[arg(long)] force: bool },
+    Stop { name: Option<String>, #[arg(long)] force: bool,
+    },
+    Restart { name: Option<String>, #[arg(long)] force: bool,
+    },
     /// Discard the writable layer; keep named volumes and SSH identity
-    Remove { name: String, #[arg(long, help = "Allow removing a running container, disconnecting its sessions")] force: bool },
+    Remove { name: String, #[arg(long, help = "Allow removing a running container, disconnecting its sessions")] force: bool,
+    },
     /// Replace with current config/image; discard writable layer, keep named volumes
-    Recreate { name: String, #[arg(long, help = "Allow replacing a running container, disconnecting its sessions")] force: bool },
+    Recreate { name: String, #[arg(long, help = "Allow replacing a running container, disconnecting its sessions")] force: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum ServicesAction {
     /// Start a detached supervisor and wait for readiness
-    Start { name: Option<String>, #[arg(long, default_value = "600")] timeout_secs: std::num::NonZeroU64 },
+    Start { name: Option<String>, #[arg(long, default_value = "600")] timeout_secs: std::num::NonZeroU64,
+    },
+    /// Replace the services supervisor with the current executable
+    Restart {
+        name: Option<String>,
+        #[arg(long, default_value = "600")]
+        timeout_secs: std::num::NonZeroU64,
+    },
     /// List all running connection supervisors
     List,
     /// Run the services supervisor in the foreground
@@ -303,16 +318,21 @@ async fn main() -> Result<()> {
     CONFIG_DIR.set(config_root).expect("configuration root initialized once");
 
     match cli.command {
-        Command::Host { action, runtime_dir } => {
+        Command::Host { action, runtime_dir,
+        } => {
             anyhow::ensure!(!cli.target.is_explicit(), "host commands take a name; use top-level run for legacy configs");
-            if let HostAction::Export { name, ssh_alias, add } = &action {
-                let machine = enclo::local_container::LocalContainer::new(name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref())?;
+            if let HostAction::Export { name, ssh_alias, add,
+            } = &action {
+                let machine = enclo::local_container::LocalContainer::new(name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref(),
+                )?;
                 let text = machine.export_ssh(ssh_alias.as_deref(), *add).await?;
                 if !add { print!("{text}"); }
                 return Ok(());
             }
-            if let HostAction::VolumeInit { name, volume, rerun } = &action {
-                let machine = enclo::local_container::LocalContainer::new(name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref())?;
+            if let HostAction::VolumeInit { name, volume, rerun,
+            } = &action {
+                let machine = enclo::local_container::LocalContainer::new(name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&machine.volume_init(volume, *rerun).await?)?);
                 return Ok(());
             }
@@ -332,7 +352,8 @@ async fn main() -> Result<()> {
                 }
             };
             let name = name.ok_or_else(|| anyhow::anyhow!("a host name is required"))?;
-            let machine = enclo::local_container::LocalContainer::new(&name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref())?;
+            let machine = enclo::local_container::LocalContainer::new(&name, &config_dir(), runtime_dir.as_deref(), cli.state_dir.as_deref(),
+            )?;
             if operation == "init" {
                 println!("{}", serde_json::to_string_pretty(&machine.container_init(force).await?)?);
                 return Ok(());
@@ -346,11 +367,6 @@ async fn main() -> Result<()> {
                 println!("null");
                 return Ok(());
             }
-            if operation == "recreate" {
-                let endpoint = machine.recreate(force).await?;
-                println!("{}", serde_json::to_string_pretty(&endpoint)?);
-                return Ok(());
-            }
             if operation == "stop" || operation == "restart" {
                 // Stopping the machine necessarily kills its SSH sessions.
                 if !force {
@@ -360,12 +376,59 @@ async fn main() -> Result<()> {
                         anyhow::ensure!(!sessions.iter().any(|s| s.session.target == target), "container has active sessions; close them or use --force");
                     }
                 }
+            }
+            let services = if operation == "restart" || operation == "recreate" {
+                if let Some(endpoint) = machine.status().await? {
+                    anyhow::ensure!(
+                        operation != "recreate" || force || !endpoint.running,
+                        "container is running; stop it first or use --force"
+                    );
+                    Some(
+                        enclo::connection::service_restart::RunningServices::for_container(
+                            &endpoint.container_id,
+                            runtime_dir.as_deref(),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(services) = &services {
+                services.stop(runtime_dir.as_deref()).await?;
+            }
+            if operation == "recreate" {
+                let endpoint = machine.recreate(force).await?;
+                if let Some(services) = &services {
+                    services
+                        .restore(
+                            runtime_dir.as_deref(),
+                            &config_dir(),
+                            cli.state_dir.as_deref(),
+                        )
+                        .await?;
+                }
+                println!("{}", serde_json::to_string_pretty(&endpoint)?);
+                return Ok(());
+            }
+            if operation == "stop" || operation == "restart" {
                 machine.stop().await?;
             }
             let status = if operation == "start" || operation == "restart" { Some(machine.start().await?) } else { machine.status().await? };
+            if let Some(services) = &services {
+                services
+                    .restore(
+                        runtime_dir.as_deref(),
+                        &config_dir(),
+                        cli.state_dir.as_deref(),
+                    )
+                    .await?;
+            }
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(())
-        },
+        }
         Command::Services {
             profile,
             runtime_dir,
@@ -377,9 +440,25 @@ async fn main() -> Result<()> {
                 "services uses --profile, not container selectors"
             );
             anyhow::ensure!(startup_fd.is_none() || matches!(action, ServicesAction::Run(_)), "internal startup FD applies only to services run");
-            if let ServicesAction::Start { name, timeout_secs } = &action {
-                let path = enclo::profiles::connection(&config_dir(), name.as_deref(), profile.as_deref())?;
-                let status = enclo::connection::supervisor::start(&path, runtime_dir.as_deref(), &config_dir(), cli.state_dir.as_deref(), std::time::Duration::from_secs(timeout_secs.get())).await?;
+            if let ServicesAction::Start { name, timeout_secs }
+            | ServicesAction::Restart { name, timeout_secs } = &action {
+                let path = enclo::profiles::connection(&config_dir(), name.as_deref(), profile.as_deref(),
+                )?;
+                let timeout = std::time::Duration::from_secs(timeout_secs.get());
+                let status = if matches!(action, ServicesAction::Restart { .. }) {
+                    enclo::connection::service_restart::restart(
+                        &path,
+                        runtime_dir.as_deref(),
+                        &config_dir(),
+                        cli.state_dir.as_deref(),
+                        timeout,
+                    )
+                    .await?
+                } else {
+                    enclo::connection::supervisor::start(&path, runtime_dir.as_deref(), &config_dir(), cli.state_dir.as_deref(),
+                        timeout,
+                    ).await?
+                };
                 println!("{}", serde_json::to_string_pretty(&status)?);
                 return Ok(());
             }
@@ -388,7 +467,8 @@ async fn main() -> Result<()> {
                 let mut statuses = Vec::new();
                 for name in enclo::connection_runtime::discover(runtime_dir.as_deref())? {
                     let path = PathBuf::from(format!("{name}.toml"));
-                    let mut status = enclo::connection::supervisor::request(&path, runtime_dir.as_deref(), "status").await?;
+                    let mut status = enclo::connection::supervisor::request(&path, runtime_dir.as_deref(), "status",
+                    ).await?;
                     if status["supervisor_running"] == true {
                         status["connection"] = serde_json::Value::String(name);
                         statuses.push(status);
@@ -398,15 +478,18 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let (operation, selected) = match action {
-                ServicesAction::List | ServicesAction::Start { .. } => unreachable!(),
+                ServicesAction::List | ServicesAction::Start { .. }
+                | ServicesAction::Restart { .. } => unreachable!(),
                 ServicesAction::Run(selected) => ("run", selected),
                 ServicesAction::Status(selected) => ("status", selected),
                 ServicesAction::Stop(selected) => ("stop", selected),
                 ServicesAction::Reload(selected) => ("reload", selected),
             };
-            let profile = enclo::profiles::connection(&config_dir(), selected.name.as_deref(), profile.as_deref())?;
+            let profile = enclo::profiles::connection(&config_dir(), selected.name.as_deref(), profile.as_deref(),
+            )?;
             if operation == "run" {
-                enclo::connection::supervisor::run_with_startup(&profile, runtime_dir.as_deref(), &config_dir(), cli.state_dir.as_deref(), startup_fd).await
+                enclo::connection::supervisor::run_with_startup(&profile, runtime_dir.as_deref(), &config_dir(), cli.state_dir.as_deref(), startup_fd,
+                ).await
             } else {
                 let status = enclo::connection::supervisor::request(
                     &profile, runtime_dir.as_deref(), operation,
@@ -431,7 +514,9 @@ async fn main() -> Result<()> {
             if selected.is_none() && profile.is_none() {
                 match &action {
                     SessionAction::List(_) => println!("{}", serde_json::to_string_pretty(&enclo::session_registry::list_all(runtime_dir.as_deref()).await?)?),
-                    SessionAction::Stop { id: Some(id), .. } => enclo::session_registry::stop_by_id(id, runtime_dir.as_deref()).await?,
+                    SessionAction::Stop { id: Some(id), .. } => {
+                        enclo::session_registry::stop_by_id(id, runtime_dir.as_deref()).await?
+                    }
                     _ => anyhow::bail!("bulk stop requires --connection NAME or --profile FILE"),
                 }
                 return Ok(());
@@ -812,7 +897,9 @@ async fn exec_into_target(
     all_env.extend_from_slice(env);
 
     let workspace_user = format!("{}:{}", loaded.ctx.uid, loaded.ctx.gid);
-    let user = user.or_else(|| loaded.config.modules.systemd.enabled.then_some(workspace_user.as_str()));
+    let user = user.or_else(|| {
+        loaded.config.modules.systemd.enabled.then_some(workspace_user.as_str())
+    });
     podman::exec(
         &loaded.ctx.container_name,
         shell,
@@ -841,7 +928,8 @@ mod cli_tests {
 
     #[test]
     fn named_host_commands_use_independent_backend() {
-        let cli = Cli::try_parse_from(["enclo", "host", "start", "dev", "--runtime-dir", "/tmp/enclo-test"]).unwrap();
+        let cli = Cli::try_parse_from(["enclo", "host", "start", "dev", "--runtime-dir", "/tmp/enclo-test",
+        ]).unwrap();
         assert!(matches!(cli.command, Command::Host { action: HostAction::Start(ConnectionName { name: Some(name) }), runtime_dir: Some(root) } if name == "dev" && root == std::path::Path::new("/tmp/enclo-test")));
         for action in ["start", "run", "reload"] {
             let error = Cli::try_parse_from(["enclo", "container", action, "dev"]).err().unwrap();
@@ -856,7 +944,8 @@ mod cli_tests {
             Command::Services { action: ServicesAction::Run(ConnectionName { name: Some(name) }), .. } if name == "work"));
         assert!(matches!(Cli::try_parse_from(["enclo", "session", "work", "--", "echo", "arg"]).unwrap().command,
             Command::Session { name: Some(name), cmd, .. } if name == "work" && cmd == ["echo", "arg"]));
-        for args in [vec!["enclo", "services", "list"], vec!["enclo", "sessions", "list"], vec!["enclo", "sessions", "list", "work"], vec!["enclo", "sessions", "stop", "--connection", "work", "--all"]] {
+        for args in [vec!["enclo", "services", "list"], vec!["enclo", "sessions", "list"], vec!["enclo", "sessions", "list", "work"], vec!["enclo", "sessions", "stop", "--connection", "work", "--all"],
+        ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }
     }
@@ -947,9 +1036,11 @@ mod cli_tests {
     #[test]
     fn selectors_conflict_even_across_nested_command_levels() {
         for args in [
-            vec!["enclo", "--host", "default", "home", "init", "-c", "file.toml"],
+            vec!["enclo", "--host", "default", "home", "init", "-c", "file.toml",
+            ],
             vec!["enclo", "enter", "--host", "default", "-d", "."],
-            vec!["enclo", "--container", "default", "home", "init", "-c", "file.toml"],
+            vec!["enclo", "--container", "default", "home", "init", "-c", "file.toml",
+            ],
             vec!["enclo", "enter", "-d", ".", "-C", "default"],
             vec!["enclo", "-C", "default", "home", "init", "-c", "file.toml"],
             vec!["enclo", "-d", ".", "enter", "-c", "file.toml"],

@@ -916,6 +916,36 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
             .len()
             == 1
     });
+    let before: serde_json::Value =
+        serde_json::from_slice(&f.cli("services").arg("status").output().unwrap().stdout).unwrap();
+    let restarted = f
+        .cli("services")
+        .args(["restart", "--timeout-secs", "30"])
+        .output()
+        .unwrap();
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let restarted: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_ne!(before["supervisor_pid"], restarted["supervisor_pid"]);
+    assert_eq!(restarted["transport_ready"], true);
+    assert!(f.children.last_mut().unwrap().try_wait().unwrap().is_none());
+    assert!(http_get(port).ends_with("hello"));
+    // Bad edits must be rejected before stopping the working supervisor.
+    fs::write(f.root.join("profile.toml"), "invalid = [").unwrap();
+    assert!(!f
+        .cli("services")
+        .arg("restart")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let unchanged: serde_json::Value =
+        serde_json::from_slice(&f.cli("services").arg("status").output().unwrap().stdout).unwrap();
+    assert_eq!(unchanged["supervisor_pid"], restarted["supervisor_pid"]);
+    fs::write(f.root.join("profile.toml"), &profile).unwrap();
     assert!(f
         .cli("services")
         .arg("stop")

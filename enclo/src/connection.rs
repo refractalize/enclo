@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 pub mod host_services;
+pub mod service_restart;
 pub mod supervisor;
 use sha2::{Digest, Sha256};
 use std::{
@@ -96,6 +97,20 @@ impl ConnectionProfile {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.services.agent_skills.enabled {
+            ensure!(
+                self.services
+                    .secrets
+                    .as_ref()
+                    .and_then(|s| s.client_binary.as_ref())
+                    .is_some(),
+                "services.agent_skills requires services.secrets.client_binary"
+            );
+            ensure!(
+                !self.services.agent_skills.agents.is_empty(),
+                "services.agent_skills.agents must not be empty when enabled"
+            );
+        }
         if let Some(secrets) = &self.services.secrets {
             ensure!(
                 secrets.remote_proxy_port > 0,
@@ -688,6 +703,25 @@ pub async fn shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agent_skills_require_a_client_and_validate_destinations() {
+        let base = "[target]\nssh='example'\n";
+        for settings in [
+            "[services.agent_skills]\nenabled=true",
+            "[services.agent_skills]\nenabled=true\nagents=[]",
+            "[services.agent_skills]\nenabled=true\nagents=['codex']",
+        ] {
+            let result = toml::from_str::<ConnectionProfile>(&format!("{base}{settings}"))
+                .and_then(|p| p.validate().map(|_| p).map_err(serde::de::Error::custom));
+            assert!(result.is_err());
+        }
+        let profile: ConnectionProfile = toml::from_str(&format!("{base}[services.secrets]\nconfig='secrets.toml'\nclient_binary='client'\n[services.agent_skills]\nenabled=true")).unwrap();
+        profile.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&profile.services.agent_skills.agents).unwrap(),
+            serde_json::json!(["agents", "claude"])
+        );
+    }
     #[test]
     fn host_target_schema_is_exclusive() {
         let profile: ConnectionProfile = toml::from_str("[target]\nhost='dev'").unwrap();
