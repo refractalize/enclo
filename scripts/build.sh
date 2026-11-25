@@ -27,10 +27,8 @@ if [[ "$(uname)" == "Darwin" ]]; then
         --workdir /workspace \
         docker.io/library/rust:alpine \
         sh -c 'CARGO_TARGET_DIR=/tmp/build cargo build --release \
-                   -p enclo-container-bridge \
                    -p enclo-container-client \
                    -p enclo-aws-credentials && \
-               install -Dm755 /tmp/build/release/enclo-container-bridge /output/ && \
                install -Dm755 /tmp/build/release/enclo-container-client /output/ && \
                install -Dm755 /tmp/build/release/enclo-aws-credentials /output/'
 

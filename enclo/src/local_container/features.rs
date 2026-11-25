@@ -233,7 +233,7 @@ impl LocalContainer {
                 id,
                 "python3",
                 "-c",
-                include_str!("../modules/nested_podman.py"),
+                include_str!("nested_podman.py"),
                 &uid.to_string(),
                 &gid.to_string(),
                 config.nested_podman.proc_mount.as_str(),

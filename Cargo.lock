@@ -581,7 +581,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
  "which 7.0.3",
@@ -608,19 +607,6 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
-]
-
-[[package]]
-name = "enclo-container-bridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "enclo-backend-protocol",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

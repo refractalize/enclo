@@ -1,6 +1,6 @@
 # Secrets Service Configuration Reference
 
-`enclo-secrets` is configured via a single TOML file referenced from the container config as `modules.secrets.config`. The file has three top-level sections: `[store]`, `[secrets]`, and `[proxy]`.
+`enclo-secrets` is configured via a single TOML file referenced from the connection profile as `services.secrets.config`. The file has three top-level sections: `[store]`, `[secrets]`, and `[proxy]`.
 
 ---
 
@@ -21,49 +21,22 @@ At least one of `secrets.socket` or `proxy` must be enabled.
 
 ---
 
-## Container networking and proxy startup
+## SSH services and proxy startup
 
-On Linux, host networking keeps the proxy on host localhost with an automatically
-allocated port. With `workspace_network = true` or an existing named bridge
-network, Enclo prepares the proxy configuration, creates the real container, and
-runs `podman init` to activate its network before starting the proxy. The container
-command starts only after the secrets service and proxy report readiness.
+The connection supervisor owns the host `enclo-secrets` process and credential
+providers. It establishes SSH forwarding and prepares connection-scoped settings
+through the container client. Sessions wait for readiness before starting.
 
-For rootless Podman, Enclo starts two processes. A host-only credential service
-runs with `serve --store-only --socket <private-path>` and owns the providers,
-approvals, cache, and token refresh. Its Unix socket is inside the instance's
-owner-only runtime directory, has mode 0600, and is never mounted into the
-container. This preserves access to host keyrings such as aws-vault's `keyctl`
-backend.
+The secrets socket and proxy endpoints are exposed through SSH, not a legacy
+Podman namespace frontend or secrets bind mount. Remote settings and CA files
+live in a private generation directory and are selected by connection name.
+Stopping services removes forwards and terminates the service process group;
+independent shells and the machine remain running. Reload validates policy and
+replaces the service generation; existing shells retain their original environment.
 
-The proxy frontend runs under `podman unshare --rootless-netns` with
-`--store-socket <private-path>`. Both incoming connections and upstream dialing
-stay in Podman's namespace; the proxy cannot use host-loopback services as
-upstreams. It forwards credential lookups to the private host socket, without
-starting providers or maintaining a second cache. The ordinary container-facing
-socket still enforces `[secrets.access]`, and never exposes the private store API.
-
-Rootful Linux uses the same staged startup and binds the listener directly on the
-host. The proxy URL uses the actual gateway IP and port 18080. Each workspace
-network has a distinct gateway, allowing that port to be reused. Multiple proxies
-on the same explicitly shared network can conflict on that port; use separate
-workspace networks.
-Non-host networking modes such as `pasta`, `slirp4netns`, `none`, and `private` are
-not supported by this gateway-based integration.
-
-The secrets Unix socket is exposed at `/run/enclo/secrets/secrets.sock` through a
-read-only directory mount at `/run/enclo/secrets`, allowing it to appear after
-container initialization. The parent `/run/enclo` stays writable for modules such
-as terminfo. Rebuild and install the container client and AWS credentials helper
-alongside Enclo so their default socket path matches. Failed creation, initialization, or
-proxy activation tears down services and removes the prepared container. The
-managed network remains available for retry. Reload signals both the host store
-and the namespaced frontend. Credential backends are stopped and reaped before
-waiting for proxy connections to drain. Shutdown drain is bounded to two seconds;
-reload retains its longer connection-drain period. Each managed service has an
-isolated process group, so the launcher's five-second forced-cleanup fallback
-also removes surviving credential subprocesses, including after a leader exits.
-This staged path is Linux-specific; macOS retains its existing integration.
+See [managed services in the SSH guide](ssh-environments.md#managed-secrets-and-proxy-services)
+for client upload, proxy mode, remote ports, readiness, and cleanup behavior.
+Standalone `enclo-secrets` flags remain available for manual deployments.
 
 ## `[store]`
 
@@ -218,7 +191,7 @@ path    = ""     # optional override
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `true` | Enable the Unix socket API |
-| `path` | string | *(managed by enclo)* | Override the socket path. Leave empty when using the enclo module. |
+| `path` | string | *(managed by enclo)* | Override the socket path. Leave empty when using the Enclo connection supervisor. |
 
 ### `[secrets.access]`
 
@@ -271,7 +244,7 @@ ca_key  = "certs/ca.key"
 
 ### `[proxy.tls]`
 
-The proxy generates a per-connection leaf certificate signed by this CA to terminate TLS. The CA certificate is automatically mounted into the container by the `secrets` module so that the container trusts it.
+The proxy generates a per-connection leaf certificate signed by this CA to terminate TLS. The connection supervisor prepares the CA certificate for connection-scoped client use; it does not modify system-wide trust.
 
 Generate a local CA on the host:
 
@@ -299,7 +272,7 @@ ca_key  = "certs/ca.key"
 
 ### `[proxy.auth]`
 
-Optional basic authentication on the proxy itself. When set, clients must present these credentials in the `Proxy-Authorization` header. The `secrets` module generates an ephemeral password and passes it to `enclo-secrets` automatically, so this section is only needed for manual `enclo-secrets` invocations.
+Optional basic authentication on the proxy itself. When set, clients must present these credentials in the `Proxy-Authorization` header. The connection supervisor generates an ephemeral password and passes it to `enclo-secrets` automatically, so this section is only needed for manual `enclo-secrets` invocations.
 
 ```toml
 [proxy.auth]
@@ -507,7 +480,7 @@ the configured limits. Other routes retain their existing approval policy;
 
 Keep `CODEX_CREDENTIALS` out of `[secrets.access].allow` when it should be used
 only by the proxy. Rebuild/install the host service, backend, and container client
-together, then restart the daemon/workspace before using this new auth type.
+together, then run `enclo services restart NAME` and open a new session before using this auth type.
 The CLI RPM supplies the container-side `codex` executable; it does not replace
 the host-side Codex installation used for login and refresh.
 

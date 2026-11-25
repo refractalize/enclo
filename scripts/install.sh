@@ -26,7 +26,7 @@ case "$PLATFORM" in
     Linux) ;;
     Darwin)
         BINARIES+=(enclo-secret-store-keychain enclo-secret-approve-macos)
-        LINUX_BINARIES+=(enclo-container-bridge enclo-container-client enclo-aws-credentials)
+        LINUX_BINARIES+=(enclo-container-client enclo-aws-credentials)
         ;;
     *) echo "Unsupported host platform: $PLATFORM" >&2; exit 1 ;;
 esac
@@ -50,68 +50,14 @@ for binary in "${BINARIES[@]}"; do
     echo "installed: ${BIN_DIR}/${binary}"
 done
 
-if [[ "$PLATFORM" == "Linux" ]]; then
-    SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
-    DBUS_SERVICES_DIR="${HOME}/.local/share/dbus-1/services"
-    mkdir -p "${SYSTEMD_USER_DIR}" "${DBUS_SERVICES_DIR}"
-    install -m644 "${PROJECT_DIR}/systemd/enclo.service" "${SYSTEMD_USER_DIR}/enclo.service"
-    install -m644 "${PROJECT_DIR}/systemd/org.enclo.service" "${DBUS_SERVICES_DIR}/org.enclo.service"
-    systemctl --user daemon-reload
-    systemctl --user enable enclo.service
-    echo "enabled enclo.service (D-Bus activated)"
-    if systemctl --user is-active --quiet enclo.service; then
-        echo "The running daemon still uses the previous binary."
-        echo "When ready, run: systemctl --user restart enclo.service"
-        echo "Restarting the daemon stops its running containers."
-    fi
-else
+# The SSH backend starts supervisors on demand; no host daemon is installed.
+if [[ "$PLATFORM" == "Darwin" ]]; then
     mkdir -p "${BIN_DIR}/linux"
     for binary in "${LINUX_BINARIES[@]}"; do
         install -m755 "${TARGET_DIR}/linux/${binary}" "${BIN_DIR}/linux/${binary}"
         echo "installed: ${BIN_DIR}/linux/${binary}"
     done
-    # Install LaunchAgent so the daemon starts on login.
-    LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
-    mkdir -p "${LAUNCH_AGENTS_DIR}"
-    PLIST_PATH="${LAUNCH_AGENTS_DIR}/org.enclo.plist"
-    ENCLO_BIN="${HOME}/.local/bin/enclo"
-    LOG_DIR="${HOME}/Library/Logs/enclo"
-    mkdir -p "${LOG_DIR}"
-    cat > "${PLIST_PATH}" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>org.enclo</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${ENCLO_BIN}</string>
-        <string>serve</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>${LOG_DIR}/daemon.log</string>
-    <key>StandardErrorPath</key>
-    <string>${LOG_DIR}/daemon.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:${HOME}/.local/bin</string>
-    </dict>
-</dict>
-</plist>
-PLIST
-    echo "installed: ${PLIST_PATH}"
-
-    # Load (or reload) the agent.
-    if launchctl list org.enclo &>/dev/null; then
-        launchctl unload "${PLIST_PATH}" 2>/dev/null || true
-    fi
-    launchctl load "${PLIST_PATH}"
-    echo "loaded: org.enclo LaunchAgent"
-
 fi
+
+echo "Installed SSH backend binaries. Existing legacy daemon registrations are not modified."
+echo "See docs/migrate-ssh-profiles.md before upgrading an installation with an active legacy daemon."

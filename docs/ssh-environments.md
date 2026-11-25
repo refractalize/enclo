@@ -1,7 +1,7 @@
 # SSH development environments
 
-This is the migration design and guide to the SSH machine backend. Top-level
-compatibility commands and the installed daemon retain their original behavior.
+This is the guide to the SSH machine backend. Legacy module/daemon commands have
+been removed; see [migration instructions](migrate-ssh-profiles.md).
 `host start/status/list/stop/restart/remove/recreate/volume-init/home-init` use local Podman directly;
 `services` and `session` use OpenSSH. None of these new paths require host
 D-Bus, host systemd, or an installed enclo daemon for orchestration. Optional
@@ -25,10 +25,7 @@ Configuration-root precedence is `--config-dir`, nonempty `ENCLO_CONFIG_DIR`,
 already application roots: `--config-dir ./config` reads
 `./config/connections/work.toml` and `./config/hosts/dev.toml`, with no extra
 `enclo` component. The flag is global and may appear before or after subcommands.
-It also applies to workspace central-profile resolution and a newly launched
-container daemon's configuration lookup. It does not relocate or isolate the
-existing daemon's IPC endpoint. Explicit `--profile`/`--config` files still select
-their supplied paths. Connection names use the same
+Explicit `--profile` files still select their supplied paths. Connection names use the same
 safe filename rules as runtime names; `work` resolves to `connections/work.toml`.
 An explicit `--profile /path/to/file.toml` remains supported, but cannot be combined
 with a positional connection name. Neither selection discovers repository-local
@@ -41,9 +38,9 @@ configuration or grants a workspace permission to select new secrets.
 ./target/debug/enclo host list
 ./target/debug/enclo host stop dev
 ./target/debug/enclo host restart dev
-# Legacy runner and daemon reload remain available separately
-./target/debug/enclo run --config ./container.toml
-./target/debug/enclo reload -C legacy
+# Aggregate read-only overview
+./target/debug/enclo status
+./target/debug/enclo status --json
 
 # Named connection profiles
 ./target/debug/enclo services start work  # background; waits for readiness
@@ -69,7 +66,7 @@ search for arbitrary SSH processes.
 When upgrading an existing config root, move its profile TOMLs from `containers/` to `hosts/` and rename `container` to `host` under `[target]` in connection profiles. Keep the `[container]` table in each host profile.
 
 The new machine commands read `hosts/NAME.toml` using the small schema below.
-For profiles using the legacy `[modules]` schema, use the top-level lifecycle commands such as `enclo run` and `enclo reload`.
+Profiles using the removed `[modules]` schema must be translated before use.
 `host remove` discards a stopped machine; `host recreate` replaces it
 with the current configuration and local image. Both preserve named volumes and
 the host SSH identity; running machines require `--force`.
@@ -507,8 +504,7 @@ sessions unless forced. A failed shutdown preserves remaining resources for retr
 The library serializes explicit lifecycle operations. Its drivers implement
 readiness checks and retryable cleanup. The foreground SSH supervisor detects
 transport exit. A separate local IPC registry tracks shell processes independently
-of the service transport. Automatic reconnection and daemon integration remain
-future work. Losing a service connection never triggers a shell or machine stop.
+of the service transport. Automatic reconnection remains future work. Losing a service connection never triggers a shell or machine stop.
 
 ## Configuration boundary
 
@@ -531,24 +527,6 @@ shells share a service instance; separate connections must not overwrite each
 other's endpoints, environment, or trust settings. Repository-local configuration
 must retain the current restriction against granting itself additional secrets
 or forwarding permissions.
-
-## Implementation sequence
-
-1. Establish independent lifecycle interfaces and ordering tests (implemented).
-2. Add connection-profile parsing and an OpenSSH driver for an existing target,
-   exercised through foreground commands (implemented; automatic reconnects pending).
-3. Host secrets/proxy processes are owned by the services supervisor, with SSH
-   forwarding, policy-preserving reload, and session-scoped client/CA preparation
-   (implemented).
-4. Optional client upload and session-scoped proxy CA preparation are implemented
-   without changes to system-wide trust. Agent forwarding remains pending.
-5. Local container provider, systemd/sshd image example, authentication, host-key
-   pinning, endpoint discovery, persistent SSH state, explicit remove/recreate,
-   managed homes, nested Podman, NVIDIA/DRM and local desktop services are implemented.
-6. The new CLI has independent machine, services and session lifetimes with
-   supervisor IPC and session ownership. Legacy commands/daemon remain available
-   for existing installations; removing them is a later compatibility decision.
-   Profiles are migrated manually using the agent guide, not by application code.
 
 ## Using the foreground SSH commands
 
@@ -757,8 +735,8 @@ use distinct names for distinct connections.
 ./target/debug/enclo services --profile /path/to/dev.toml stop
 ```
 
-`services run` runs in the foreground. There is no global daemon or implicit background
-process. A second supervisor for the same name is rejected. `stop` closes services
+`services run` runs in the foreground. `services start` launches a detached
+supervisor, and `session` starts one when needed. There is no global daemon. A second supervisor for the same name is rejected. `stop` closes services
 and exits the supervisor; shells remain running. A stopped supervisor cannot
 receive requests, so start it again with the CLI. `status` reports a stopped
 supervisor as JSON, even if the runtime directory does not yet exist.
@@ -806,8 +784,8 @@ uses `/existing/path/connections/<name>`; use the same root for services,
 shells, and session-management commands. Short paths are required by Unix socket
 limits. Lock files/directories remain after shutdown to avoid lock-inode races;
 service sockets/readiness files are removed and session sockets remain until their
-owners exit. This experimental layout replaces the earlier hash-named directories;
-stop old checkout processes before switching versions.
+owners exit. Older hash-named runtime layouts are not discovered; stop old checkout
+processes before switching versions.
 
 For isolated checkout use, set the variable in each terminal (or inherit it from
 your development shell):
@@ -832,13 +810,12 @@ and mode 0700; `mkdir -m 700` does not change permissions of an existing directo
 
 Empty `ENCLO_RUNTIME_DIR` and `ENCLO_CONFIG_DIR` are treated as unset. Use an absolute, short path so
 commands from different working directories share the same sockets. This setting
-only affects the new services/session runtime; it does not change profile lookup
-or redirect the existing container daemon/backend.
+only affects the services/session runtime; it does not change profile lookup.
 
 ## Development and verification
 
-Do not install this branch on the development host or restart the installed
-enclo daemon. Tests must not assume host D-Bus or systemd availability.
+Tests must use isolated config, runtime, and state roots and must not modify an
+installed environment. They must not assume host D-Bus or systemd availability.
 
 The initial ordering and failure tests use in-memory drivers:
 

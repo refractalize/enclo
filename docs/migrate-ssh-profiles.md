@@ -1,3 +1,37 @@
+# Migrating from the removed module/daemon backend
+
+The host CLI no longer supports the legacy module runner, daemon, or workspace
+configuration discovery. Translate profiles before using the current binary.
+
+| Removed host command | SSH replacement |
+| --- | --- |
+| `start`, `stop`, `restart` | `host start`, `host stop`, `host restart` |
+| `enter`, `exec` | `session NAME [-- COMMAND]` |
+| `reload` | `services reload NAME` |
+| `status` (daemon) | `status` (aggregate) or `host status NAME` |
+| `home init`, `setup-volume` | Host home/instance volume declarations and initialization |
+| `run`, `serve`, `untrust` | Removed; use explicit host and connection profiles |
+
+`--host`/`--container` (`-C`), `--config` (`-c`), and `--directory` (`-d`) selectors
+are removed. Use named profiles and `--config-dir`; connection commands also accept
+`--profile`. Container-client `run` is a separate command and remains available.
+
+## Existing daemon installations
+
+Before replacing an installed binary, close legacy sessions and stop the old daemon
+when ready: stopping it can stop containers that it owns. On Linux, disable/stop
+`enclo.service`, remove its old user unit and `org.enclo.service` D-Bus activation file,
+then reload user systemd. On macOS, unload and remove the old `org.enclo` LaunchAgent.
+Do not confuse the host daemon with systemd inside a development container.
+
+The installer no longer creates or activates these registrations, and does not
+remove existing registrations, configurations, containers, or volumes automatically.
+The old writable layer and any unmounted data need explicit preservation before
+container recreation. SSH host identities and named/bind-mounted persistent data
+follow the lifecycle documented in the SSH guide.
+
+## Profile translation reference
+
 # Agent guide: migrate a legacy enclo profile
 
 Use this guide to manually translate a user's small set of profiles. There is no

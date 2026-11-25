@@ -1,10 +1,9 @@
 # Secrets config with GitHub token fetched from pass and injected via HTTPS proxy.
 #
-# Usage in container config:
-#   [modules.secrets]
-#   enabled = true
+# Usage in connection config:
+#   [services.secrets]
 #   config  = "examples/github-pass.toml"
-#   mode    = "explicit"   # sets $ENCLO_PROXY; use "implicit" to set $HTTP_PROXY/$HTTPS_PROXY
+#   proxy_mode = "explicit"   # sets $ENCLO_PROXY; use "implicit" to set $HTTP_PROXY/$HTTPS_PROXY
 
 # Default route cache settings so you're not asked on every request.
 # Idle TTL resets on each access; max TTL is a hard ceiling.

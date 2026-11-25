@@ -3,7 +3,6 @@ members = [
     "enclo-logging",
     "enclo",
     "enclo-backend-protocol",
-    "enclo-container-bridge",
     "enclo-secret-store-pass",
     "enclo-secret-store-aws-vault",
     "enclo-secret-store-github",

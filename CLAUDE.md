@@ -1,98 +1,52 @@
-# CLAUDE.md
+# Repository guidance
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Enclo manages SSH development hosts, service connections, and independent sessions.
+The legacy module runner, global daemon, and workspace discovery have been removed.
+Do not reintroduce their CLI routes or host systemd/D-Bus/LaunchAgent activation.
 
 ## Commands
 
-```bash
-# Build everything
-cargo build
-
-# Build a specific crate
-cargo build -p enclo
-
-# Run tests
-cargo test
-
-# Run tests for a specific crate
-cargo test -p enclo-secret-store
-
-# Run a specific test
-cargo test -p enclo-secret-store test_name
-
-# Check without building
-cargo check
-
-# Lint
-cargo clippy
-
-# Run the main daemon (requires config at ~/.config/enclo/dev.toml)
-cargo run -p enclo -- serve
-
-# Run a container directly (blocking)
-cargo run -p enclo -- run dev
+```sh
+cargo check --workspace
+cargo test --workspace
+cargo build --release --workspace
+cargo run -p enclo -- status
+cargo run -p enclo -- host start dev
+cargo run -p enclo -- session work
 ```
+
+`mise run build` builds release artifacts; `mise run install:prebuilt` installs
+prebuilt artifacts only. Neither installation nor ordinary tests should administer
+existing user containers or service supervisors. Real-container smoke tests are
+opt-in via `scripts/smoke-local-machine.py` and use isolated temporary resources.
+Some integration tests require local sockets and are explicitly ignored by default.
 
 ## Architecture
 
-This is a Cargo workspace of several binaries that together form a rootless container launcher and security toolchain.
+- `enclo/src/local_container*`: local Podman host lifecycle, persistent volumes,
+  SSH identities, systemd, nested Podman, and GPU/desktop configuration.
+- `enclo/src/connection*`: OpenSSH transport, connection supervisors, host secrets,
+  proxy and skill preparation, reload/restart, and independent shells.
+- `enclo/src/session_registry.rs`: live session-owner sockets; no PID-file liveness.
+- `enclo/src/status.rs`: read-only aggregate status with partial-error reporting.
+- `enclo/src/lifecycle.rs`: independent machine/service/session lifetime contracts.
+- `enclo/src/desktop.rs`, `wayland_security.rs`: scoped local desktop integration.
+- `enclo-secrets`: secret approvals, routing, cache, and optional HTTP/HTTPS proxy.
+- `enclo-secret-store-*`: subprocess providers using `enclo-backend-protocol`.
+- `enclo-container-client`: separate in-container CLI, including `get`, `run`, and
+  service installation. Its commands are distinct from the host CLI.
+- `enclo-aws-credentials`: container credential helper.
+- `enclo-secret-approve-macos`: native Swift approval dialog.
 
-### Workspace crates
+Host and connection profiles live in `hosts/NAME.toml` and `connections/NAME.toml`
+under `--config-dir` / `ENCLO_CONFIG_DIR` / the XDG configuration directory.
+Runtime ownership lives under `--runtime-dir` / `ENCLO_RUNTIME_DIR`; durable SSH
+identity and initialization state use `--state-dir` / `ENCLO_STATE_DIR`.
+Never infer that runtime files are durable, or stop sessions when stopping services.
 
-| Crate | Binary | Role |
-|---|---|---|
-| `enclo` | `enclo` | Main orchestrator — manages container lifecycle and modules |
-| `enclo-secrets` | `enclo-secrets` | Full secret service: Unix socket API, optional MitM HTTPS proxy, TLS, store stack |
-| `enclo-backend-protocol` | (library) | Shared length-prefixed JSON codec and client/server protocol for backend processes |
-| `enclo-secret-store-pass` | `enclo-secret-store-pass` | Backend: fetches secrets from `pass` |
-| `enclo-secret-store-aws-vault` | `enclo-secret-store-aws-vault` | Backend: fetches secrets from `aws-vault` |
-| `enclo-secret-store-keychain` | `enclo-secret-store-keychain` | Backend: fetches secrets from macOS Keychain |
-| `enclo-aws-credentials` | `enclo-aws-credentials` | In-container helper to serve AWS credentials |
-| `enclo-container-client` | `enclo` (in-container) | In-container CLI: `get`, `run`, `proxy` subcommands |
-| `enclo-container-bridge` | `enclo-container-bridge` | macOS bridge: tunnels the secrets socket over `podman exec` into the container |
-| `enclo-secret-approve-macos` | `enclo-secret-approve-macos` | macOS Swift helper: shows a native approval dialog for secret access |
+Systemd inside a container is supported and distinct from the removed host daemon.
+Use Podman's systemd-mode runtime mounts; warn for nested Podman without systemd.
 
-### Main orchestrator (`enclo`)
-
-`enclo serve` runs a daemon that manages container instances. On Linux it uses D-Bus (`org.enclo.Manager`); on macOS it listens on a Unix socket (`$XDG_RUNTIME_DIR/enclo/daemon.sock`). Each container config lives at `~/.config/enclo/containers/<NAME>.toml` (see `default.toml.example`).
-
-The **Module trait** (`enclo/src/module.rs`) is the core abstraction. Each module implements `setup()` which returns `ModuleOutput` (env vars, volume mounts, raw podman args, post-start commands). Modules are registered in `enclo/src/modules/mod.rs` and topologically sorted by the **Orchestrator** (`orchestrator.rs`) before container start.
-
-`Context` (`context.rs`) carries per-container runtime state: home, UID, `$XDG_RUNTIME_DIR`, and `enclo_dir` (`$XDG_RUNTIME_DIR/enclo/<name>/`). Modules use `ctx.module_dir("name")` for per-module temp state.
-
-### Secret store pipeline
-
-Secrets flow through a layered stack inside `enclo-secrets/src/store/`:
-
-```
-client request
-  → StoreStack::get()
-    → Cache (optional, in-memory, mlock-able)
-    → Confirm (optional, debounced — uses pinentry on Linux, native dialog via enclo-secret-approve-macos on macOS)
-    → Router (wildcard pattern → backend name)
-      → BackendClient → subprocess (pass, aws-vault, keychain, …)
-```
-
-Backend processes communicate over stdin/stdout using the length-prefixed JSON protocol in `enclo-backend-protocol`. A backend just needs to implement `server::run(handler)`. The `BackendClient` handles auto-restart (up to 10 restarts per 60s window). Backend binaries are looked up by name (`enclo-secret-store-<name>`) on `PATH`.
-
-Secret names support query-string parameters (`SECRET_NAME?param1=value1`). The Router strips the query string for pattern matching but forwards the full name to the backend.
-
-### Proxy (`enclo-proxy`)
-
-An HTTP/HTTPS proxy that MitM-intercepts CONNECT tunnels (TLS termination with a local CA), then injects `Authorization` headers into outbound requests based on the secret store. Reloads config on SIGHUP.
-
-### Install scripts
-
-Each crate has an `install.sh` that copies the compiled binary to `~/.local/bin/`. The root `install.sh` installs all of them.
-
-### Systemd
-
-`systemd/enclo.service` — user service for the D-Bus daemon.
-`systemd/org.enclo.service` — D-Bus activation service.
-
-### Config path conventions
-
-- Main container config: `~/.config/enclo/containers/<name>.toml`
-- Proxy config: `~/.config/enclo-proxy/config.toml`
-- Secrets config: typically referenced by path from the container config; no fixed location
-- Runtime state: `$XDG_RUNTIME_DIR/enclo/<container-name>/` (the `enclo_dir` in `Context`)
+See `docs/architecture.md`, `docs/configuration.md`, `docs/commands.md`, and
+`docs/ssh-environments.md`. Legacy profile translation is documented separately in
+`docs/migrate-ssh-profiles.md`.

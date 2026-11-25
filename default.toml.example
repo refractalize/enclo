@@ -1,37 +1,15 @@
+# Copy to ~/.config/enclo/hosts/default.toml.
+# Build a compatible image first; see examples/ssh-machine.
 [container]
-name = "dev"
-image = "localhost/dev-container:latest"
-network = "host"
-userns = "keep-id"
-keep_groups = true
-security_label_disable = true
-exec_shell = "zsh"
-# pids_limit = 2048   # max PIDs in the container; -1 for unlimited
+image = "localhost/enclo-ssh-test:latest"
 
-[modules]
+[ssh]
+user = "developer"
 
-[modules.podman_socket]
-enabled = true
-
-[modules.docker_socket]
-enabled = true
-
-[modules.gpg_agent]
-enabled = true
-
-[modules.ssh_agent]
-enabled = true
-# backend = "gpg_agent"   # or "standalone" for a regular ssh-agent process
-# socket_path = ""        # override host socket path (optional)
-
-[modules.dbus_proxy]
-enabled = true
-allowed_interfaces = ["org.freedesktop.portal.Desktop"]
-
-[modules.nvidia]
+# For a systemd-capable image (recommended with nested Podman):
+# [systemd]
 # enabled = true
 
-[modules.secrets]
-# enabled = true
-# Path to the enclo-secrets config file (relative to this file or absolute).
-config = "secrets-config.toml"
+# Create ~/.config/enclo/connections/default.toml separately:
+# [target]
+# host = "default"

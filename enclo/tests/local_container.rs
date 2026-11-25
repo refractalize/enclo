@@ -1327,3 +1327,126 @@ target={path='/data/nested'}",
         assert!(!f.dir.join("machine.json").exists());
     }
 }
+
+#[test]
+fn overview_lists_only_running_hosts_and_preserves_partial_results() {
+    let f = Fixture::new();
+    let empty = f.ok(&["status", "--json"]);
+    assert_eq!(empty["hosts"], serde_json::json!([]));
+    assert_eq!(empty["services"], serde_json::json!([]));
+    assert_eq!(empty["sessions"], serde_json::json!([]));
+    assert_eq!(empty["errors"], serde_json::json!([]));
+    f.ok(&["host", "start", "dev"]);
+    assert_eq!(f.ok(&["status", "--json"])["hosts"].as_array().unwrap().len(), 1);
+    let text = f.run(&["status"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Running hosts (1)"));
+    assert!(text.contains("dev  running"));
+    assert!(text.contains("Running services (0)"));
+    assert!(text.contains("Running sessions (0)"));
+    f.ok(&["host", "stop", "dev"]);
+    assert_eq!(f.ok(&["status", "--json"])["hosts"], serde_json::json!([]));
+    // Failure to query hosts must still return valid JSON for other sources.
+    fs::write(f.dir.join("bin/podman"), "#!/bin/sh\nexit 125\n").unwrap();
+    let failed = f.run(&["status", "--json"]);
+    assert!(!failed.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert!(status["errors"][0].as_str().unwrap().starts_with("hosts:"));
+    assert_eq!(status["services"], serde_json::json!([]));
+    assert_eq!(status["sessions"], serde_json::json!([]));
+}
+
+#[tokio::test]
+#[ignore = "binds local supervisor and session sockets"]
+async fn overview_discovers_live_services_and_sessions_without_profiles() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fixture::new();
+    let runtime = f.dir.join("runtime");
+    let profile = std::path::Path::new("external.toml");
+    let dir = enclo::connection_runtime::directory(profile, Some(&runtime)).unwrap();
+    enclo::connection_runtime::prepare(&dir).unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.join("supervisor.sock")).unwrap();
+    let supervisor = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).await.unwrap();
+        assert_eq!(request, "status");
+        stream.write_all(br#"{"status":{"supervisor_running":true,"supervisor_pid":123,"transport_ready":false,"target":"remote","last_error":"SSH disconnected","secrets":{"running":true,"pid":456}},"error":null}"#).await.unwrap();
+    });
+    let registration = enclo::session_registry::Registry::resolve(profile, Some(&runtime)).unwrap()
+        .register("remote".into()).unwrap();
+    let id = registration.info.id.clone();
+    let session = tokio::spawn(async move { registration.next_request().await.unwrap(); });
+    let output = tokio::process::Command::from(f.command(&["status", "--json"]))
+        .output().await.unwrap();
+    supervisor.await.unwrap();
+    session.await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["services"][0]["connection"], "external");
+    assert_eq!(status["services"][0]["transport_ready"], false);
+    assert_eq!(status["services"][0]["secrets"]["pid"], 456);
+    assert_eq!(status["sessions"][0]["id"], id);
+    assert_eq!(status["sessions"][0]["connection"], "external");
+    assert_eq!(status["errors"], serde_json::json!([]));
+    // Overview must never start hosts, services, or a daemon.
+    let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert!(calls.contains("\"ps\""));
+}
+
+#[tokio::test]
+#[ignore = "binds local supervisor and session sockets"]
+async fn overview_keeps_sessions_when_services_stop_or_time_out() {
+    for stalled in [false, true] {
+        let f = Fixture::new();
+        let runtime = f.dir.join("runtime");
+        let profile = std::path::Path::new("work.toml");
+        let registration = enclo::session_registry::Registry::resolve(profile, Some(&runtime))
+            .unwrap().register("remote".into()).unwrap();
+        let id = registration.info.id.clone();
+        let session = tokio::spawn(async move { registration.next_request().await.unwrap(); });
+        let dir = enclo::connection_runtime::directory(profile, Some(&runtime)).unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.join("supervisor.sock")).unwrap();
+        let supervisor = if stalled {
+            Some(tokio::spawn(async move {
+                let (_stream, _) = listener.accept().await.unwrap();
+                std::future::pending::<()>().await;
+            }))
+        } else {
+            // A stale socket remains after a supervisor exits.
+            drop(listener);
+            None
+        };
+        let started = std::time::Instant::now();
+        let output = tokio::process::Command::from(f.command(&["status", "--json"]))
+            .output().await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        if let Some(supervisor) = supervisor { supervisor.abort(); }
+        session.await.unwrap();
+        assert_eq!(output.status.success(), !stalled);
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(status["sessions"][0]["id"], id);
+        assert_eq!(status["services"], serde_json::json!([]));
+        if stalled {
+            assert_eq!(status["errors"][0], "services/work: status query timed out");
+        } else {
+            assert_eq!(status["errors"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn overview_times_out_podman_without_losing_other_sections() {
+    let f = Fixture::new();
+    fs::write(f.dir.join("bin/podman"), "#!/bin/sh\nexec sleep 30\n").unwrap();
+    let started = std::time::Instant::now();
+    let output = f.run(&["status", "--json"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(12));
+    assert!(!output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["errors"][0], "hosts: Podman query timed out");
+    assert_eq!(status["services"], serde_json::json!([]));
+    assert_eq!(status["sessions"], serde_json::json!([]));
+}
