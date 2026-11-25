@@ -308,6 +308,12 @@ impl LocalContainer {
         self.start_locked(config).await
     }
     async fn start_locked(&self, config: Config) -> Result<Endpoint> {
+        if config.nested_podman.enabled && !config.systemd.enabled {
+            eprintln!(
+                "Warning: host '{}' enables nested Podman without systemd. Runtime state under /run may persist across restarts and prevent nested Podman from starting after a host reboot. Use a systemd-capable image and set [systemd] enabled = true, then recreate the container so Podman's systemd mode manages the temporary runtime mounts.",
+                self.name
+            );
+        }
         let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&config)?));
         crate::connection_runtime::prepare(&self.dir)?;
         self.migrate_identity()?;

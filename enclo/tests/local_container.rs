@@ -780,6 +780,7 @@ fn machine_features_wire_devices_setup_and_local_desktop_without_host_services()
             assert!(run.contains(&flag.into()), "{flag}");
         }
         assert!(f.dir.join("nested-ready").exists());
+        assert!(!run.iter().any(|arg| arg.starts_with("--tmpfs")));
         assert!(f.state().join("desktop/sockets").is_dir());
         let machine: serde_json::Value =
             serde_json::from_slice(&fs::read(f.dir.join("machine.json")).unwrap()).unwrap();
@@ -801,6 +802,28 @@ fn machine_features_wire_devices_setup_and_local_desktop_without_host_services()
         assert_eq!(f.ok(&["host", "status", "dev"])["running"], false);
     }
 }
+#[test]
+fn nested_podman_without_systemd_warns_only_on_start() {
+    for nested in [false, true] {
+        for systemd in [false, true] {
+            let f = Fixture::new();
+            fs::write(
+                f.dir.join("config/hosts/dev.toml"),
+                format!("[container]\nimage='fixture:latest'\n[ssh]\nuser='dev'\n[nested_podman]\nenabled={nested}\n[systemd]\nenabled={systemd}\n"),
+            ).unwrap();
+            let result = f.run(&["host", "start", "dev"]);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(stderr.contains("enables nested Podman without systemd"), nested && !systemd);
+            let endpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(endpoint["running"], true);
+            let status = f.run(&["host", "status", "dev"]);
+            assert!(status.status.success());
+            assert!(!String::from_utf8_lossy(&status.stderr).contains("enables nested Podman without systemd"));
+        }
+    }
+}
+
 #[test]
 fn nested_proc_mode_is_explicit_and_probe_failure_stops_machine() {
     for mode in ["private", "host"] {
