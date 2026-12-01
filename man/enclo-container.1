@@ -3,26 +3,29 @@
 enclo \- in-container enclo client
 .SH SYNOPSIS
 .B enclo
+[\fB\-\-connection\fR NAME]
 .I COMMAND
 [\fIARGS\fR...]
 .SH DESCRIPTION
-Inside a container managed by
-.BR enclo (1),
-the
-.B enclo
-binary is the
-.B enclo-container-client
-program, installed at
-.I /usr/local/bin/enclo
-by the
-.B container_client
-module (enabled by default).
-.PP
-It provides three commands: fetching secrets from the
-.B enclo-secrets
-Unix socket, running commands with fetched secrets injected as environment
-variables, and routing traffic through the enclo HTTPS proxy.
+When a connection profile sets
+.BR services.secrets.client_binary ,
+service startup installs the client at
+.I ~/.local/bin/enclo
+on the SSH target.
+.SH OPTIONS
+.TP
+.B \-\-connection NAME
+Select an active connection for the target user. This option takes precedence over
+.BR ENCLO_CONNECTION .
+Without a selector the client automatically selects the only active connection.
 .SH COMMANDS
+.SS aws-credentials
+.B enclo aws-credentials PROFILE
+[\fB\-\-socket\fR PATH]
+.PP
+Fetch AWS credentials for the named profile and write the provider's
+.B credential_process
+JSON to standard output.
 .SS get
 Fetch one or more secrets and print them to stdout.
 .PP
@@ -38,7 +41,9 @@ is required.
 .TP
 .BR \-s ", " \-\-socket " " \fIPATH\fR
 Path to the enclo-secrets Unix socket.
-Default:
+Defaults to
+.B ENCLO_SECRETS_SOCKET
+when set, otherwise
 .IR /run/enclo/secrets/secrets.sock .
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
@@ -77,7 +82,9 @@ with the fetched secrets added.
 .TP
 .BR \-s ", " \-\-socket " " \fIPATH\fR
 Path to the enclo-secrets Unix socket.
-Default:
+Defaults to
+.B ENCLO_SECRETS_SOCKET
+when set, otherwise
 .IR /run/enclo/secrets/secrets.sock .
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
@@ -97,7 +104,7 @@ set from
 or print those env vars.
 .PP
 .B enclo proxy
-[\fB\-\-env\fR]
+.B \-\-env
 .PP
 .B enclo proxy
 .B \-\-
@@ -105,12 +112,8 @@ or print those env vars.
 [\fIARGS\fR...]
 .PP
 .B $ENCLO_PROXY
-is set by the
-.B secrets
-module when
-.B mode = "explicit"
-(the default). It contains the proxy URL including ephemeral basic-auth
-credentials generated at container start.
+comes from the connection's secrets service when the proxy is enabled.
+Its URL includes credentials for the current service generation.
 .TP
 .B \-\-env
 Print

@@ -2,7 +2,11 @@
 
 Inside the container, the `enclo` binary is the `enclo-container-client`. It provides commands for fetching secrets and running commands with secrets or proxy settings injected as environment variables.
 
-The binary is installed at `/usr/local/bin/enclo` by the `container_client` module (enabled by default).
+When a connection profile sets `services.secrets.client_binary`, starting services installs that binary at `~/.local/bin/enclo` on the SSH target.
+
+The client selects the only active connection automatically. If several connections are active for the same target user, select one with `enclo --connection NAME COMMAND` or set `ENCLO_CONNECTION`. The command-line option takes precedence.
+
+Commands that accept `--socket` use `ENCLO_SECRETS_SOCKET` by default, falling back to `/run/enclo/secrets/secrets.sock`.
 
 ---
 
@@ -20,7 +24,7 @@ At least one name or `--group` is required.
 
 | Flag | Default | Description |
 |---|---|---|
-| `-s, --socket <PATH>` | `/run/enclo/secrets/secrets.sock` | Path to the `enclo-secrets` Unix socket |
+| `-s, --socket <PATH>` | Socket default above | Path to the `enclo-secrets` Unix socket |
 | `-c, --config <PATH>` | `$XDG_CONFIG_HOME/enclo/client.toml` | Client config file (for group definitions) |
 | `-g, --group <GROUP>` | — | Fetch all secrets in the named group. May be repeated or comma-separated. |
 | `--env` | `false` | Print secrets as shell `export` statements instead of JSON |
@@ -85,7 +89,7 @@ The `--` separator is required. The command inherits the current environment wit
 
 | Flag | Default | Description |
 |---|---|---|
-| `-s, --socket <PATH>` | `/run/enclo/secrets/secrets.sock` | Path to the `enclo-secrets` Unix socket |
+| `-s, --socket <PATH>` | Socket default above | Path to the `enclo-secrets` Unix socket |
 | `-c, --config <PATH>` | `$XDG_CONFIG_HOME/enclo/client.toml` | Client config file |
 | `-g, --group <GROUP>` | — | Fetch all secrets in the named group |
 
@@ -112,11 +116,11 @@ enclo run "AWS_CREDENTIALS?profile=prod" -- terraform apply
 Run a command with `$HTTP_PROXY` and `$HTTPS_PROXY` set from `$ENCLO_PROXY`, or print the proxy env vars.
 
 ```
-enclo proxy [--env]
+enclo proxy --env
 enclo proxy -- CMD [ARGS...]
 ```
 
-`$ENCLO_PROXY` is set by the `secrets` module when `mode = "explicit"` (the default). It contains the full proxy URL including the ephemeral basic-auth credentials generated at container start.
+The connection’s secrets service supplies `ENCLO_PROXY` when the proxy is enabled. Its URL contains credentials for the current service generation.
 
 ### Options
 
@@ -145,6 +149,15 @@ HTTP_PROXY="$ENCLO_PROXY" HTTPS_PROXY="$ENCLO_PROXY" some-tool
 
 ---
 
+## `enclo aws-credentials PROFILE [--socket PATH]`
+
+Fetch AWS credentials for the named profile and write the provider’s `credential_process` JSON to stdout. For example, an AWS config on the target can select the `work` connection and the host’s `prod` credentials profile. Use the installed client’s absolute path for your target user.
+
+```ini
+[profile development]
+credential_process = /home/developer/.local/bin/enclo --connection work aws-credentials prod
+```
+
 ## Client config (`client.toml`)
 
 Groups of secrets can be defined in the client config file at `$XDG_CONFIG_HOME/enclo/client.toml` (default: `~/.config/enclo/client.toml` inside the container).
@@ -169,7 +182,7 @@ Deduplication is applied: if the same secret name appears in both a positional a
 ## See also
 
 - [Secrets configuration](secrets-configuration.md)
-- [Container configuration — secrets module](configuration.md#modulessecrets)
+- [Managed secrets and proxy services](ssh-environments.md#managed-secrets-and-proxy-services)
 - `man enclo-container`
 
 ## `enclo auth setup codex [--socket PATH]`

@@ -325,7 +325,7 @@ auth = { type = "basic", username = "git", secret = "GITHUB_TOKEN" }
 auth = { type = "header", name = "X-Api-Key", secret = "API_KEY" }
 ```
 
-The proxy reloads its rules on `SIGHUP` (triggered by `enclo reload -C <name>`).
+After editing the policy, run `enclo services reload NAME` on the host. The supervisor validates the configuration and reconnects the named connection’s services with the updated policy.
 
 ---
 
