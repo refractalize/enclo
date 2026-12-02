@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "enclo",
-    about = "SSH development hosts, services, and sessions"
+    about = "SSH development hosts, connections, and sessions"
 )]
 struct Cli {
     /// Enclo configuration root (overrides ENCLO_CONFIG_DIR)
@@ -30,8 +30,8 @@ enum Command {
         #[arg(long, global = true)]
         runtime_dir: Option<PathBuf>,
     },
-    /// Control a named SSH services supervisor
-    Services {
+    /// Manage SSH connections and their services
+    Connections {
         #[arg(long, global = true)]
         profile: Option<PathBuf>,
         /// Runtime parent directory (overrides ENCLO_RUNTIME_DIR)
@@ -40,7 +40,7 @@ enum Command {
         #[arg(long, hide = true, global = true)]
         startup_fd: Option<i32>,
         #[command(subcommand)]
-        action: ServicesAction,
+        action: ConnectionAction,
     },
     /// List or explicitly terminate SSH sessions, even when services are stopped
     Sessions {
@@ -59,7 +59,7 @@ enum Command {
         /// Same connection TOML file used by the running services supervisor
         #[arg(long)]
         profile: Option<PathBuf>,
-        /// Runtime parent directory (overrides ENCLO_RUNTIME_DIR; same as services run)
+        /// Runtime parent directory (overrides ENCLO_RUNTIME_DIR; same as connections run)
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
         /// Starting directory inside the target; overrides session.workdir in the profile
@@ -162,7 +162,7 @@ enum HostAction {
 }
 
 #[derive(Subcommand)]
-enum ServicesAction {
+enum ConnectionAction {
     /// Start a detached supervisor and wait for readiness
     Start {
         name: Option<String>,
@@ -382,18 +382,18 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(())
         }
-        Command::Services {
+        Command::Connections {
             profile,
             runtime_dir,
             startup_fd,
             action,
         } => {
             anyhow::ensure!(
-                startup_fd.is_none() || matches!(action, ServicesAction::Run(_)),
-                "internal startup FD applies only to services run"
+                startup_fd.is_none() || matches!(action, ConnectionAction::Run(_)),
+                "internal startup FD applies only to connections run"
             );
-            if let ServicesAction::Start { name, timeout_secs }
-            | ServicesAction::Restart { name, timeout_secs } = &action
+            if let ConnectionAction::Start { name, timeout_secs }
+            | ConnectionAction::Restart { name, timeout_secs } = &action
             {
                 let path = enclo::profiles::connection(
                     &config_dir(),
@@ -401,7 +401,7 @@ async fn main() -> Result<()> {
                     profile.as_deref(),
                 )?;
                 let timeout = std::time::Duration::from_secs(timeout_secs.get());
-                let status = if matches!(action, ServicesAction::Restart { .. }) {
+                let status = if matches!(action, ConnectionAction::Restart { .. }) {
                     enclo::connection::service_restart::restart(
                         &path,
                         runtime_dir.as_deref(),
@@ -423,8 +423,11 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&status)?);
                 return Ok(());
             }
-            if matches!(action, ServicesAction::List) {
-                anyhow::ensure!(profile.is_none(), "services list does not accept --profile");
+            if matches!(action, ConnectionAction::List) {
+                anyhow::ensure!(
+                    profile.is_none(),
+                    "connections list does not accept --profile"
+                );
                 let mut statuses = Vec::new();
                 for name in enclo::connection_runtime::discover(runtime_dir.as_deref())? {
                     let path = PathBuf::from(format!("{name}.toml"));
@@ -443,13 +446,13 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let (operation, selected) = match action {
-                ServicesAction::List
-                | ServicesAction::Start { .. }
-                | ServicesAction::Restart { .. } => unreachable!(),
-                ServicesAction::Run(selected) => ("run", selected),
-                ServicesAction::Status(selected) => ("status", selected),
-                ServicesAction::Stop(selected) => ("stop", selected),
-                ServicesAction::Reload(selected) => ("reload", selected),
+                ConnectionAction::List
+                | ConnectionAction::Start { .. }
+                | ConnectionAction::Restart { .. } => unreachable!(),
+                ConnectionAction::Run(selected) => ("run", selected),
+                ConnectionAction::Status(selected) => ("status", selected),
+                ConnectionAction::Stop(selected) => ("stop", selected),
+                ConnectionAction::Reload(selected) => ("reload", selected),
             };
             let profile = enclo::profiles::connection(
                 &config_dir(),
@@ -590,16 +593,20 @@ mod cli_tests {
 
     #[test]
     fn named_connections_and_global_discovery_parse() {
+        let retired = Cli::try_parse_from(["enclo", "services", "list"])
+            .err()
+            .unwrap();
+        assert_eq!(retired.kind(), clap::error::ErrorKind::InvalidSubcommand);
         assert!(
-            matches!(Cli::try_parse_from(["enclo", "services", "run", "work"]).unwrap().command,
-            Command::Services { action: ServicesAction::Run(ConnectionName { name: Some(name) }), .. } if name == "work")
+            matches!(Cli::try_parse_from(["enclo", "connections", "run", "work"]).unwrap().command,
+            Command::Connections { action: ConnectionAction::Run(ConnectionName { name: Some(name) }), .. } if name == "work")
         );
         assert!(
             matches!(Cli::try_parse_from(["enclo", "session", "work", "--", "echo", "arg"]).unwrap().command,
             Command::Session { name: Some(name), cmd, .. } if name == "work" && cmd == ["echo", "arg"])
         );
         for args in [
-            vec!["enclo", "services", "list"],
+            vec!["enclo", "connections", "list"],
             vec!["enclo", "sessions", "list"],
             vec!["enclo", "sessions", "list", "work"],
             vec!["enclo", "sessions", "stop", "--connection", "work", "--all"],
@@ -629,13 +636,13 @@ mod cli_tests {
     #[test]
     fn services_run_and_session_preserve_remote_arguments() {
         for args in [
-            vec!["enclo", "services", "run", "--profile", "dev.toml"],
-            vec!["enclo", "services", "--profile", "dev.toml", "run"],
+            vec!["enclo", "connections", "run", "--profile", "dev.toml"],
+            vec!["enclo", "connections", "--profile", "dev.toml", "run"],
         ] {
             assert!(matches!(
                 Cli::try_parse_from(args).unwrap().command,
-                Command::Services {
-                    action: ServicesAction::Run(_),
+                Command::Connections {
+                    action: ConnectionAction::Run(_),
                     ..
                 }
             ));
@@ -679,12 +686,17 @@ mod cli_tests {
             assert!(Cli::try_parse_from(["enclo", command, "--profile", "dev.toml"]).is_err());
         }
         assert!(
-            Cli::try_parse_from(["enclo", "services", "start", "--profile", "dev.toml"]).is_ok()
+            Cli::try_parse_from(["enclo", "connections", "start", "--profile", "dev.toml"]).is_ok()
         );
-        assert!(
-            Cli::try_parse_from(["enclo", "services", "start", "work", "--timeout-secs", "0"])
-                .is_err()
-        );
+        assert!(Cli::try_parse_from([
+            "enclo",
+            "connections",
+            "start",
+            "work",
+            "--timeout-secs",
+            "0"
+        ])
+        .is_err());
     }
 
     #[test]

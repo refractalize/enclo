@@ -178,7 +178,7 @@ def main():
 
         def start_services():
             log = open(root / f'services-{len(processes)}.log', 'w+')
-            process = subprocess.Popen([str(binary), 'services', 'run', 'work'],
+            process = subprocess.Popen([str(binary), 'connections', 'run', 'work'],
                                        env=env, stdout=log, stderr=log)
             processes.append(process)
             try:
@@ -231,14 +231,14 @@ def main():
                 subprocess.run(['ssh', '-F', str(exported), 'enclo-dev', 'true'], check=True, timeout=15)
             assert initial['running'] and initial['port'] > 0
             assert len(data('host', 'list')) == 1
-            assert not data('services', 'list')
+            assert not data('connections', 'list')
             state = Path(initial['state_directory'])
             identity = (state / 'client_ed25519').read_bytes()
             known_hosts = state / f"instances/{initial['container_id']}/known_hosts"
             pinned_key = known_hosts.read_bytes()
 
             supervisor = start_services()
-            assert data('services', 'status', 'work')['transport_ready']
+            assert data('connections', 'status', 'work')['transport_ready']
             if args.secrets:
                 exported_client = root / 'client-ssh-config'
                 exported_client.write_text(cli('host', 'export', 'dev').stdout)
@@ -308,7 +308,7 @@ def main():
             wait(lambda: len(data('sessions', 'list')) == 1)
             refusal = cli('host', 'stop', 'dev', check=False)
             assert refusal.returncode != 0 and 'active sessions' in refusal.stderr
-            cli('services', 'stop', 'work')
+            cli('connections', 'stop', 'work')
             supervisor.wait(timeout=10)
             assert session.poll() is None
             assert data('host', 'status', 'dev')['running']
@@ -320,7 +320,7 @@ def main():
             assert session.wait(timeout=10) == 143
 
             print('Deleting runtime files while retaining the running machine and SSH identity…', flush=True)
-            cli('services', 'stop', 'work')
+            cli('connections', 'stop', 'work')
             supervisor.wait(timeout=10)
             shutil.rmtree(runtime)
             supervisor = start_services()
@@ -339,7 +339,7 @@ def main():
                 assert refused.returncode != 0 and 'container is running' in refused.stderr
             cli('host', 'stop', 'dev')
             assert not data('host', 'status', 'dev')['running']
-            wait(lambda: not data('services', 'status', 'work')['transport_ready'])
+            wait(lambda: not data('connections', 'status', 'work')['transport_ready'])
             assert supervisor.poll() is None  # unhealthy supervisor remains controllable
             restarted = data('host', 'start', 'dev')
             assert restarted['container_id'] == initial['container_id']
@@ -352,14 +352,14 @@ def main():
             assert pinned_key == known_hosts.read_bytes()
             # Make the diagnostic cache deliberately wrong: live discovery must win.
             (runtime / 'containers/dev/endpoint.json').write_text('{}')
-            cli('services', 'reload', 'work')
+            cli('connections', 'reload', 'work')
             assert shell('sh', '-c', 'cat "$HOME/enclo-smoke-marker"').stdout == 'preserved'
             tunnel()
             secrets_check()
-            cli('services', 'stop', 'work')
+            cli('connections', 'stop', 'work')
             supervisor.wait(timeout=10)
             cli('host', 'stop', 'dev')
-            assert not data('services', 'list') and not data('sessions', 'list')
+            assert not data('connections', 'list') and not data('sessions', 'list')
 
             print('Recreating the test machine; checking fresh identity and host-key discovery…', flush=True)
             # Recreate applies changed config and discards only the writable layer.
@@ -406,7 +406,7 @@ def main():
             assert changed.stdout.strip() == '2'
             tunnel()
             secrets_check()
-            cli('services', 'stop', 'work')
+            cli('connections', 'stop', 'work')
             supervisor.wait(timeout=10)
             cli('host', 'stop', 'dev')
             cli('host', 'remove', 'dev')

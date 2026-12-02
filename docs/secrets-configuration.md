@@ -325,7 +325,7 @@ auth = { type = "basic", username = "git", secret = "GITHUB_TOKEN" }
 auth = { type = "header", name = "X-Api-Key", secret = "API_KEY" }
 ```
 
-After editing the policy, run `enclo services reload NAME` on the host. The supervisor validates the configuration and reconnects the named connection’s services with the updated policy.
+After editing the policy, run `enclo connections reload NAME` on the host. The supervisor validates the configuration and reconnects the named connection’s services with the updated policy.
 
 ---
 
@@ -480,7 +480,7 @@ the configured limits. Other routes retain their existing approval policy;
 
 Keep `CODEX_CREDENTIALS` out of `[secrets.access].allow` when it should be used
 only by the proxy. Rebuild/install the host service, backend, and container client
-together, then run `enclo services restart NAME` and open a new session before using this auth type.
+together, then run `enclo connections restart NAME` and open a new session before using this auth type.
 The CLI RPM supplies the container-side `codex` executable; it does not replace
 the host-side Codex installation used for login and refresh.
 

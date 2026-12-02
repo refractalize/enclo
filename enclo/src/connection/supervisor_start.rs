@@ -51,7 +51,7 @@ pub async fn start(
     }
     command
         .env("ENCLO_LOG_TARGET", log_target.as_str())
-        .args(["services", "run", "--profile"])
+        .args(["connections", "run", "--profile"])
         .arg(&path)
         .arg("--runtime-dir")
         .arg(
@@ -119,8 +119,7 @@ pub async fn start(
             {
                 let _ = launch.child.kill().await;
             }
-            Err(error)
-                .with_context(|| format!("could not start services; log: {}", log_location))
+            Err(error).with_context(|| format!("could not start services; log: {}", log_location))
         }
     }
 }

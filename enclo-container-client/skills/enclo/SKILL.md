@@ -66,7 +66,7 @@ for the SDK to consume. Do not persist the returned access keys in files.
 ## Missing services or denied access
 
 Use `enclo --help` and subcommand help for syntax. If services are unavailable,
-report that the host needs `enclo services start CONNECTION` (or a restart/reload
+report that the host needs `enclo connections start CONNECTION` (or a restart/reload
 of its configured services). The client inside this environment cannot start
 the host supervisor. If a credential profile, secret, or proxy rule is missing
 or denied, report the specific requirement so the host configuration can be

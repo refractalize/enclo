@@ -7,7 +7,7 @@ configuration discovery. Translate profiles before using the current binary.
 | --- | --- |
 | `start`, `stop`, `restart` | `host start`, `host stop`, `host restart` |
 | `enter`, `exec` | `session NAME [-- COMMAND]` |
-| `reload` | `services reload NAME` |
+| `reload` | `connections reload NAME` |
 | `status` (daemon) | `status` (aggregate) or `host status NAME` |
 | `home init`, `setup-volume` | Host home/instance volume declarations and initialization |
 | `run`, `serve`, `untrust` | Removed; use explicit host and connection profiles |
@@ -112,7 +112,7 @@ seccomp/masked-path restrictions and exposes FUSE/TUN devices; preserve this
 choice only when the original workflow needs it.
 
 Wayland and D-Bus are local-only descriptor-passing integrations. Container config
-owns permissions and the socket mount; `services run` owns the security context
+owns permissions and the socket mount; `connections run` owns the security context
 and proxy processes. Do not mount the raw compositor socket or session bus as a
 fallback. The compositor must support `wp_security_context_manager_v1`. Only one
 connection may own desktop services for a given machine at a time.
@@ -128,11 +128,11 @@ export ENCLO_STATE_DIR=/tmp/enclo-migration/state
 # Populate config/hosts/dev.toml and config/connections/work.toml first.
 cargo build -p enclo -p enclo-secrets -p enclo-container-client --offline
 target/debug/enclo host start dev
-target/debug/enclo services run work       # keep this foreground process running
+target/debug/enclo connections run work       # keep this foreground process running
 # In another terminal with the same directory overrides:
 target/debug/enclo session work -- id
 target/debug/enclo host list
-target/debug/enclo services list
+target/debug/enclo connections list
 target/debug/enclo sessions list
 ```
 
@@ -143,7 +143,7 @@ automates isolated fixtures, including `--secrets`, `--managed-home`,
 launch a private bus, not the desktop bus. Hardware and real compositor tests are
 separate optional validation and should be reported as untested if unavailable.
 
-Check that a shell survives `services stop work`, a new session starts services again,
+Check that a shell survives `connections stop work`, a new session starts services again,
 and services can restart. Stop services and sessions before testing container
 stop/start or recreation. `host recreate` discards the writable layer;
 managed home data must survive. Use `host home-init dev --rerun` only when

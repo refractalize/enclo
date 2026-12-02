@@ -92,7 +92,7 @@ impl Fixture {
         cmd
     }
     fn services_run(&self) -> Command {
-        let mut cmd = self.cli("services");
+        let mut cmd = self.cli("connections");
         cmd.arg("run");
         cmd
     }
@@ -207,11 +207,11 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     fs::create_dir_all(&central).unwrap();
     std::os::unix::fs::symlink(f.root.join("profile.toml"), central.join("profile.toml")).unwrap();
     std::os::unix::fs::symlink(f.root.join("ssh_config"), central.join("ssh_config")).unwrap();
-    let status = f.cli("services").arg("status").output().unwrap();
+    let status = f.cli("connections").arg("status").output().unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["supervisor_running"], false);
     let child = f
-        .named_cli("services")
+        .named_cli("connections")
         .args(["run", "profile"])
         .stderr(f.log("connect.log"))
         .spawn()
@@ -226,7 +226,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
         }
         f.ready()
     });
-    let all_services = f.named_cli("services").arg("list").output().unwrap();
+    let all_services = f.named_cli("connections").arg("list").output().unwrap();
     assert!(
         all_services.status.success(),
         "{}",
@@ -259,7 +259,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
         .status
         .success());
     wait_for(|| !f.ready());
-    let status = f.cli("services").arg("status").output().unwrap();
+    let status = f.cli("connections").arg("status").output().unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["supervisor_running"], true);
     assert_eq!(status["transport_ready"], false);
@@ -315,7 +315,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
         "{original}\n[[forwards]]\ndirection='local'\nspec='127.0.0.1:{extra}:127.0.0.1:{http}'\n"
     );
     fs::write(&profile_path, &desired).unwrap();
-    let reload = f.cli("services").arg("reload").output().unwrap();
+    let reload = f.cli("connections").arg("reload").output().unwrap();
     assert!(
         reload.status.success(),
         "{}",
@@ -327,14 +327,14 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     assert!(http_get(extra).ends_with("hello"));
     fs::write(&profile_path, "invalid = [").unwrap();
     assert!(!f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
         .status
         .success());
     assert!(http_get(extra).ends_with("hello"));
-    let status = f.cli("services").arg("status").output().unwrap();
+    let status = f.cli("connections").arg("status").output().unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["supervisor_running"], true);
     assert_eq!(status["transport_ready"], true);
@@ -343,7 +343,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     let occupied_reload = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied_reload.local_addr().unwrap().port();
     fs::write(&profile_path, format!("{desired}\n[[forwards]]\ndirection='local'\nspec='127.0.0.1:{port}:127.0.0.1:{http}'\n")).unwrap();
-    let failed = f.cli("services").arg("reload").output().unwrap();
+    let failed = f.cli("connections").arg("reload").output().unwrap();
     assert!(!failed.status.success());
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("previous configuration restored"),
@@ -353,7 +353,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     assert!(http_get(extra).ends_with("hello"));
     fs::write(&profile_path, &original).unwrap();
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
@@ -364,7 +364,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
         assert!(f.children[index].try_wait().unwrap().is_none());
     }
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("stop")
         .output()
         .unwrap()
@@ -414,7 +414,7 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     assert!(http_get(remote).ends_with("hello"));
     // Explicit termination must also work with no service supervisor running.
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("stop")
         .output()
         .unwrap()
@@ -487,8 +487,11 @@ fn forwards_outlive_shells_and_disconnect_leaves_machine_running() {
     let untrusted = f.services_run().output().unwrap();
     assert!(!untrusted.status.success());
     assert!(String::from_utf8_lossy(&untrusted.stderr).contains("ssh.log"));
-    assert!(fs::read_to_string(f.root.join("connections/profile/ssh.log"))
-        .unwrap().contains("Host key verification failed"));
+    assert!(
+        fs::read_to_string(f.root.join("connections/profile/ssh.log"))
+            .unwrap()
+            .contains("Host key verification failed")
+    );
     assert!(fs::read(f.root.join("known_hosts")).unwrap().is_empty());
     assert!(f.children[0].try_wait().unwrap().is_none());
 }
@@ -561,7 +564,7 @@ secret = "PROXY_ONLY"
     let mut command = Command::new(env!("CARGO_BIN_EXE_enclo"));
     command.env("ENCLO_LOG_TARGET", "file");
     command
-        .args(["services", "run", "--profile"])
+        .args(["connections", "run", "--profile"])
         .arg(f.root.join("profile.toml"))
         .args(["--runtime-dir", "."])
         .current_dir(&f.root);
@@ -676,7 +679,7 @@ secret = "PROXY_ONLY"
     assert!(fs::read_to_string(f.root.join("requests"))
         .unwrap()
         .contains("PROXY_ONLY"));
-    let status = f.cli("services").arg("status").output().unwrap();
+    let status = f.cli("connections").arg("status").output().unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["secrets"]["running"], true);
     let remote = PathBuf::from(status["secrets"]["remote_directory"].as_str().unwrap());
@@ -693,7 +696,7 @@ secret = "PROXY_ONLY"
     // Parse/TLS validation fails before disturbing the working service.
     fs::write(f.root.join("secrets.toml"), "[broken").unwrap();
     assert!(!f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
@@ -714,7 +717,7 @@ secret = "PROXY_ONLY"
         ),
     )
     .unwrap();
-    let failed = f.cli("services").arg("reload").output().unwrap();
+    let failed = f.cli("connections").arg("reload").output().unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("previous configuration restored"));
     fs::write(f.root.join("profile.toml"), &profile).unwrap();
@@ -740,7 +743,7 @@ secret = "PROXY_ONLY"
     )
     .unwrap();
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
@@ -749,7 +752,7 @@ secret = "PROXY_ONLY"
     assert!(!run(&f, &["enclo", "get", "ALLOWED"]).status.success());
     assert!(f.children[2].try_wait().unwrap().is_none());
     // A dead credential process makes the whole services generation unready.
-    let status = f.cli("services").arg("status").output().unwrap();
+    let status = f.cli("connections").arg("status").output().unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     let pid = status["secrets"]["pid"].as_u64().unwrap() as i32;
     unsafe {
@@ -768,7 +771,7 @@ secret = "PROXY_ONLY"
     )
     .unwrap();
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
@@ -789,7 +792,7 @@ secret = "PROXY_ONLY"
     )
     .unwrap();
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
@@ -807,7 +810,7 @@ secret = "PROXY_ONLY"
         .parse()
         .unwrap();
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("stop")
         .output()
         .unwrap()
@@ -851,7 +854,7 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
             let _ = self.0.output();
         }
     }
-    let mut stop = f.cli("services");
+    let mut stop = f.cli("connections");
     stop.arg("stop");
     let _stop = Stop(stop);
     let one = f
@@ -877,7 +880,7 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
         );
         assert_eq!(result.stdout, expected.as_bytes());
     }
-    let state = f.cli("services").arg("status").output().unwrap();
+    let state = f.cli("connections").arg("status").output().unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
     assert_eq!(state["transport_ready"], true);
     assert!(http_get(port).ends_with("hello"));
@@ -890,12 +893,12 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
         0o600
     );
     assert!(f.shell(&["true"]).status.success());
-    let duplicate = f.cli("services").arg("start").output().unwrap();
+    let duplicate = f.cli("connections").arg("start").output().unwrap();
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already have"));
     assert!(f.shell(&["true"]).status.success());
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("reload")
         .output()
         .unwrap()
@@ -917,9 +920,10 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
             == 1
     });
     let before: serde_json::Value =
-        serde_json::from_slice(&f.cli("services").arg("status").output().unwrap().stdout).unwrap();
+        serde_json::from_slice(&f.cli("connections").arg("status").output().unwrap().stdout)
+            .unwrap();
     let restarted = f
-        .cli("services")
+        .cli("connections")
         .args(["restart", "--timeout-secs", "30"])
         .output()
         .unwrap();
@@ -936,18 +940,19 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
     // Bad edits must be rejected before stopping the working supervisor.
     fs::write(f.root.join("profile.toml"), "invalid = [").unwrap();
     assert!(!f
-        .cli("services")
+        .cli("connections")
         .arg("restart")
         .output()
         .unwrap()
         .status
         .success());
     let unchanged: serde_json::Value =
-        serde_json::from_slice(&f.cli("services").arg("status").output().unwrap().stdout).unwrap();
+        serde_json::from_slice(&f.cli("connections").arg("status").output().unwrap().stdout)
+            .unwrap();
     assert_eq!(unchanged["supervisor_pid"], restarted["supervisor_pid"]);
     fs::write(f.root.join("profile.toml"), &profile).unwrap();
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("stop")
         .output()
         .unwrap()
@@ -957,7 +962,7 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
     let mut failed = None;
     let occupied = TcpListener::bind(("127.0.0.1", port)).unwrap();
     wait_for(|| {
-        let out = f.cli("services").arg("start").output().unwrap();
+        let out = f.cli("connections").arg("start").output().unwrap();
         if String::from_utf8_lossy(&out.stderr).contains("already have") {
             return false;
         }
@@ -979,7 +984,7 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
     assert!(!f.root.join("must-not-execute").exists());
     drop(occupied);
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("start")
         .output()
         .unwrap()
@@ -987,7 +992,7 @@ fn background_start_reports_readiness_failure_and_preserves_sessions() {
         .success());
     assert!(f.shell(&["true"]).status.success());
     assert!(f
-        .cli("services")
+        .cli("connections")
         .arg("stop")
         .output()
         .unwrap()
@@ -1022,7 +1027,7 @@ fn background_start_timeout_cleans_up() {
     .unwrap();
     let now = Instant::now();
     let result = f
-        .cli("services")
+        .cli("connections")
         .args(["start", "--timeout-secs", "1"])
         .output()
         .unwrap();
@@ -1030,7 +1035,7 @@ fn background_start_timeout_cleans_up() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("timed out"));
     assert!(now.elapsed() < Duration::from_secs(15));
     assert!(!f.ready());
-    let result = f.cli("services").arg("status").output().unwrap();
+    let result = f.cli("connections").arg("status").output().unwrap();
     let status: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(status["supervisor_running"], false);
 }

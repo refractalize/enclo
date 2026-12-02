@@ -10,7 +10,7 @@ The host CLI uses the SSH backend exclusively. Run `enclo --help` or a subcomman
 | `host remove/recreate` | Explicitly discard or replace a container writable layer |
 | `host init/home-init/volume-init` | Initialize instances and persistent volumes |
 | `host export` | Export SSH configuration |
-| `services start/run/status/list/stop/restart/reload` | Manage connection supervisors |
+| `connections start/run/status/list/stop/restart/reload` | Manage connection supervisors |
 | `session NAME -- COMMAND` | Open a shell or execute a command over SSH |
 | `sessions list/stop` | Discover or terminate registered sessions |
 | `auth login codex` | Manage dedicated host credentials |

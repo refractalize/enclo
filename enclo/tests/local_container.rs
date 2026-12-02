@@ -221,10 +221,7 @@ fn independent_machine_lifecycle_and_fresh_endpoint_discovery() {
         key,
         fs::read(fixture.state().join("client_ed25519")).unwrap()
     );
-    assert_eq!(
-        fixture.ok(&["host", "list"]).as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(fixture.ok(&["host", "list"]).as_array().unwrap().len(), 1);
     let config_path = fixture.dir.join("config/hosts/dev.toml");
     let original = fs::read_to_string(&config_path).unwrap();
     fs::write(&config_path, format!("{original}\n# comment only\n")).unwrap();
@@ -240,10 +237,7 @@ fn independent_machine_lifecycle_and_fresh_endpoint_discovery() {
     );
     fs::write(&config_path, original).unwrap();
     fixture.ok(&["host", "stop", "dev"]);
-    assert_eq!(
-        fixture.ok(&["host", "status", "dev"])["running"],
-        false
-    );
+    assert_eq!(fixture.ok(&["host", "status", "dev"])["running"], false);
     assert_eq!(fixture.ok(&["host", "start", "dev"])["port"], 23457);
     assert!(runtime.join("ssh_config-abc123-23457").exists());
     let calls = fs::read_to_string(fixture.dir.join("calls")).unwrap();
@@ -340,7 +334,7 @@ fn container_services_and_sessions_use_real_ssh() {
     wait(|| TcpStream::connect(("127.0.0.1", port)).is_ok());
     children.0.push(
         fixture
-            .command(&["services", "run", "work"])
+            .command(&["connections", "run", "work"])
             .stderr(Stdio::from(
                 fs::File::create(fixture.dir.join("services.log")).unwrap(),
             ))
@@ -357,7 +351,7 @@ fn container_services_and_sessions_use_real_ssh() {
         fixture.dir.join("runtime/connections/work/ready").exists()
     });
     assert_eq!(
-        fixture.ok(&["services", "status", "work"])["transport_ready"],
+        fixture.ok(&["connections", "status", "work"])["transport_ready"],
         true
     );
     let result = fixture.run(&[
@@ -391,7 +385,7 @@ fn container_services_and_sessions_use_real_ssh() {
     let result = fixture.run(&["host", "stop", "dev"]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("active sessions"));
-    fixture.ok(&["services", "stop", "work"]);
+    fixture.ok(&["connections", "stop", "work"]);
     assert!(children.0[2].try_wait().unwrap().is_none());
     assert_eq!(fixture.ok(&["host", "status", "dev"])["running"], true);
     let result = fixture.run(&["sessions", "stop", "--connection", "work", "--all"]);
@@ -407,7 +401,7 @@ fn container_services_and_sessions_use_real_ssh() {
             let _ = self.0.output();
         }
     }
-    let _stop = Stop(fixture.command(&["services", "stop", "work"]));
+    let _stop = Stop(fixture.command(&["connections", "stop", "work"]));
     let result = fixture.run(&["session", "work", "--", "true"]);
     assert!(
         result.status.success(),
@@ -416,49 +410,49 @@ fn container_services_and_sessions_use_real_ssh() {
     );
     assert_eq!(fixture.ok(&["host", "status", "dev"])["running"], true);
     assert_eq!(
-        fixture.ok(&["services", "status", "work"])["transport_ready"],
+        fixture.ok(&["connections", "status", "work"])["transport_ready"],
         true
     );
     // Restore every running connection, including a profile outside config/.
     let external = fixture.dir.join("external.toml");
     fs::write(&external, "[target]\nhost='dev'\n").unwrap();
     let external_str = external.to_str().unwrap();
-    fixture.ok(&["services", "--profile", external_str, "start"]);
-    let _external_stop = Stop(fixture.command(&["services", "--profile", external_str, "stop"]));
+    fixture.ok(&["connections", "--profile", external_str, "start"]);
+    let _external_stop = Stop(fixture.command(&["connections", "--profile", external_str, "stop"]));
     fs::write(
         fixture.dir.join("config/connections/inactive.toml"),
         "[target]\nhost='dev'\n",
     )
     .unwrap();
-    let before = fixture.ok(&["services", "status", "work"]);
+    let before = fixture.ok(&["connections", "status", "work"]);
     fixture.ok(&["host", "restart", "dev"]);
-    let restarted = fixture.ok(&["services", "status", "work"]);
+    let restarted = fixture.ok(&["connections", "status", "work"]);
     assert_eq!(restarted["transport_ready"], true);
     assert_ne!(before["supervisor_pid"], restarted["supervisor_pid"]);
     assert_eq!(
-        fixture.ok(&["services", "--profile", external_str, "status"])["transport_ready"],
+        fixture.ok(&["connections", "--profile", external_str, "status"])["transport_ready"],
         true
     );
     assert_eq!(
-        fixture.ok(&["services", "status", "inactive"])["supervisor_running"],
+        fixture.ok(&["connections", "status", "inactive"])["supervisor_running"],
         false
     );
     // Refusing recreation must leave service supervisors untouched.
     assert!(!fixture.run(&["host", "recreate", "dev"]).status.success());
     assert_eq!(
-        fixture.ok(&["services", "status", "work"])["supervisor_pid"],
+        fixture.ok(&["connections", "status", "work"])["supervisor_pid"],
         restarted["supervisor_pid"]
     );
     fixture.ok(&["host", "recreate", "dev", "--force"]);
-    let recreated = fixture.ok(&["services", "status", "work"]);
+    let recreated = fixture.ok(&["connections", "status", "work"]);
     assert_eq!(recreated["transport_ready"], true);
     assert_ne!(recreated["supervisor_pid"], restarted["supervisor_pid"]);
     assert_eq!(
-        fixture.ok(&["services", "--profile", external_str, "status"])["target"],
+        fixture.ok(&["connections", "--profile", external_str, "status"])["target"],
         "enclo-abc124"
     );
     assert_eq!(
-        fixture.ok(&["services", "status", "inactive"])["supervisor_running"],
+        fixture.ok(&["connections", "status", "inactive"])["supervisor_running"],
         false
     );
     let result = fixture.run(&["session", "work", "--", "true"]);
@@ -468,10 +462,10 @@ fn container_services_and_sessions_use_real_ssh() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(
-        fixture.ok(&["services", "status", "work"])["target"],
+        fixture.ok(&["connections", "status", "work"])["target"],
         "enclo-abc124"
     );
-    fixture.ok(&["services", "stop", "work"]);
+    fixture.ok(&["connections", "stop", "work"]);
     fixture.ok(&["host", "stop", "dev"]);
 }
 
@@ -812,14 +806,22 @@ fn nested_podman_without_systemd_warns_only_on_start() {
                 format!("[container]\nimage='fixture:latest'\n[ssh]\nuser='dev'\n[nested_podman]\nenabled={nested}\n[systemd]\nenabled={systemd}\n"),
             ).unwrap();
             let result = f.run(&["host", "start", "dev"]);
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
             let stderr = String::from_utf8_lossy(&result.stderr);
-            assert_eq!(stderr.contains("enables nested Podman without systemd"), nested && !systemd);
+            assert_eq!(
+                stderr.contains("enables nested Podman without systemd"),
+                nested && !systemd
+            );
             let endpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
             assert_eq!(endpoint["running"], true);
             let status = f.run(&["host", "status", "dev"]);
             assert!(status.status.success());
-            assert!(!String::from_utf8_lossy(&status.stderr).contains("enables nested Podman without systemd"));
+            assert!(!String::from_utf8_lossy(&status.stderr)
+                .contains("enables nested Podman without systemd"));
         }
     }
 }
@@ -880,9 +882,11 @@ fn nested_podman_supports_unmanaged_homes() {
 #[test]
 fn nested_podman_rejects_root_account_and_stops_machine() {
     let f = Fixture::new();
-    fs::write(f.dir.join("config/hosts/dev.toml"),
+    fs::write(
+        f.dir.join("config/hosts/dev.toml"),
         "[container]\nimage='fixture:latest'\n[ssh]\nuser='root'\n[nested_podman]\nenabled=true\n",
-    ).unwrap();
+    )
+    .unwrap();
     let result = f.run(&["host", "start", "dev"]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("must be non-root"));
@@ -1002,10 +1006,7 @@ fn fixed_ssh_port_and_stable_export_trust_survive_recreation() {
     fs::write(f.dir.join("host.pub"), "ssh-ed25519 AAAANEW fixture").unwrap();
     assert!(!f.run(&["host", "start", "dev"]).status.success());
     assert_eq!(fs::read_to_string(&pin).unwrap(), first);
-    assert_eq!(
-        f.ok(&["host", "recreate", "dev", "--force"])["port"],
-        2222
-    );
+    assert_eq!(f.ok(&["host", "recreate", "dev", "--force"])["port"], 2222);
     assert!(fs::read_to_string(&pin).unwrap().contains("AAAANEW"));
     assert_eq!(f.run(&["host", "export", "dev"]).stdout, before.stdout);
     assert!(
@@ -1046,14 +1047,26 @@ fn container_init_follows_home_and_tracks_instance_not_home_lifetime() {
     f.ok(&["host", "init", "dev"]);
     f.ok(&["host", "stop", "dev"]);
     f.ok(&["host", "start", "dev"]);
-    assert_eq!(fs::read_to_string(f.dir.join("init-work/count")).unwrap(), "init\n");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("init-work/count")).unwrap(),
+        "init\n"
+    );
     fs::write(&path, config.replace("echo init", "echo changed")).unwrap();
     f.ok(&["host", "start", "dev"]);
-    assert_eq!(fs::read_to_string(f.dir.join("init-work/count")).unwrap(), "init\n");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("init-work/count")).unwrap(),
+        "init\n"
+    );
     f.ok(&["host", "init", "dev", "--rerun"]);
     f.ok(&["host", "recreate", "dev", "--force"]);
-    assert_eq!(fs::read_to_string(f.dir.join("init-work/count")).unwrap(), "init\nchanged\nchanged\n");
-    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "home\n");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("init-work/count")).unwrap(),
+        "init\nchanged\nchanged\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir.join("home/count")).unwrap(),
+        "home\n"
+    );
 }
 
 #[test]
@@ -1070,7 +1083,12 @@ fn container_init_failure_and_timeout_stop_machine_and_are_retryable() {
         assert!(!f.dir.join("checkpoint/container-init").exists());
         fs::write(&path, config.replace(script, "echo success >> count")).unwrap();
         f.ok(&["host", "start", "dev"]);
-        assert_eq!(fs::read_to_string(f.dir.join("hook-user")).unwrap(), format!("{}:{}", unsafe { libc::geteuid() }, unsafe { libc::getegid() }));
+        assert_eq!(
+            fs::read_to_string(f.dir.join("hook-user")).unwrap(),
+            format!("{}:{}", unsafe { libc::geteuid() }, unsafe {
+                libc::getegid()
+            })
+        );
         assert!(f.dir.join("checkpoint/container-init").exists());
         fs::write(&path, config).unwrap();
         assert!(!f.run(&["host", "init", "dev", "--rerun"]).status.success());
@@ -1080,7 +1098,10 @@ fn container_init_failure_and_timeout_stop_machine_and_are_retryable() {
 
 #[test]
 fn container_init_rejects_invalid_configuration() {
-    for options in ["timeout_secs=0", "user='--root'", "command=\"bad\\u0000command\"",
+    for options in [
+        "timeout_secs=0",
+        "user='--root'",
+        "command=\"bad\\u0000command\"",
     ] {
         let f = Fixture::new();
         fs::write(f.dir.join("config/hosts/dev.toml"), format!("[container]\nimage='fixture:latest'\n[container.init]\n{options}\n[ssh]\nuser='dev'\n")).unwrap();
@@ -1096,33 +1117,60 @@ fn hostname_is_passed_to_podman_and_changes_require_recreation() {
     let original = fs::read_to_string(&path).unwrap();
     f.ok(&["host", "start", "dev"]);
     let initial_calls = fs::read_to_string(f.dir.join("calls")).unwrap();
-    let initial: Vec<Vec<String>> = initial_calls.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let initial: Vec<Vec<String>> = initial_calls
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     let run = initial.iter().find(|args| args[0] == "run").unwrap();
     let hostname = &run[run.iter().position(|arg| arg == "--hostname").unwrap() + 1];
     assert!(hostname.starts_with("enclo-"));
     assert!(hostname.ends_with("-dev"));
     assert!(hostname.len() <= 63);
-    fs::write(&path, original.replace("[container]", "[container]\nhostname='forbes'"),
-    ).unwrap();
+    fs::write(
+        &path,
+        original.replace("[container]", "[container]\nhostname='forbes'"),
+    )
+    .unwrap();
     let changed = f.run(&["host", "start", "dev"]);
     assert!(!changed.status.success());
     assert!(String::from_utf8_lossy(&changed.stderr).contains("configuration changed"));
     f.ok(&["host", "recreate", "dev", "--force"]);
-    let calls: Vec<Vec<String>> = fs::read_to_string(f.dir.join("calls")).unwrap().lines()
-        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let calls: Vec<Vec<String>> = fs::read_to_string(f.dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     let run = calls.iter().rev().find(|args| args[0] == "run").unwrap();
-    assert_eq!(run[run.iter().position(|arg| arg == "--hostname").unwrap() + 1], "forbes");
+    assert_eq!(
+        run[run.iter().position(|arg| arg == "--hostname").unwrap() + 1],
+        "forbes"
+    );
     assert!(!run.iter().any(|arg| arg.starts_with("--privileged")));
 }
 
 #[test]
 fn invalid_hostnames_are_rejected_before_podman() {
-    for name in ["", "-bad", "bad-", "two words", "a..b", "a/b", "forbes\nother", "é", &"a".repeat(65),
+    for name in [
+        "",
+        "-bad",
+        "bad-",
+        "two words",
+        "a..b",
+        "a/b",
+        "forbes\nother",
+        "é",
+        &"a".repeat(65),
     ] {
         let f = Fixture::new();
         let path = f.dir.join("config/hosts/dev.toml");
-        fs::write(&path, format!("[container]\nimage='fixture:latest'\nhostname={}\n[ssh]\nuser='dev'\n", serde_json::to_string(name).unwrap()),
-        ).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "[container]\nimage='fixture:latest'\nhostname={}\n[ssh]\nuser='dev'\n",
+                serde_json::to_string(name).unwrap()
+            ),
+        )
+        .unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success());
         assert!(!f.dir.join("calls").exists());
     }
@@ -1163,24 +1211,39 @@ command = "echo workspace >> count"
     let recreated = f.ok(&["host", "recreate", "dev", "--force"]);
     assert_eq!(first["instance_volumes"], recreated["instance_volumes"]);
     assert_ne!(first["container_id"], recreated["container_id"]);
-    assert_eq!(fs::read_to_string(&count).unwrap(), "workspace
-");
+    assert_eq!(
+        fs::read_to_string(&count).unwrap(),
+        "workspace
+"
+    );
     f.ok(&["host", "volume-init", "dev", "workspace", "--rerun"]);
-    assert_eq!(fs::read_to_string(&count).unwrap(), "workspace
+    assert_eq!(
+        fs::read_to_string(&count).unwrap(),
+        "workspace
 workspace
-");
-    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "home
-");
+"
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir.join("home/count")).unwrap(),
+        "home
+"
+    );
     // A new host using the same declaration gets new volumes, not copied data.
     f.ok(&["host", "remove", "dev", "--force"]);
     fs::write(f.dir.join("config/hosts/other.toml"), config).unwrap();
     let other = f.ok(&["host", "start", "other"]);
-    for (original, new) in volumes.iter().zip(other["instance_volumes"].as_array().unwrap()) {
+    for (original, new) in volumes
+        .iter()
+        .zip(other["instance_volumes"].as_array().unwrap())
+    {
         assert_ne!(original["volume"], new["volume"]);
     }
     let other_workspace = other["instance_volumes"][1]["volume"].as_str().unwrap();
-    assert_eq!(fs::read_to_string(f.dir.join(format!("data-{other_workspace}/count"))).unwrap(), "workspace
-");
+    assert_eq!(
+        fs::read_to_string(f.dir.join(format!("data-{other_workspace}/count"))).unwrap(),
+        "workspace
+"
+    );
     let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
     assert!(calls.contains("shared-cache:/cache"));
     assert!(calls.contains("/tmp/shared-projects:/projects"));
@@ -1196,51 +1259,85 @@ image='fixture:latest'
 [ssh]
 user='dev'
 ";
-    fs::write(&path, format!("{base}[home]
+    fs::write(
+        &path,
+        format!(
+            "{base}[home]
 enabled=true
 [home.init]
 command='echo once >> count'
-"),
-    ).unwrap();
+"
+        ),
+    )
+    .unwrap();
     let old = f.ok(&["host", "start", "dev"]);
     // Simulate a container created before instance-volume metadata existed.
     let machine_path = f.dir.join("machine.json");
-    let mut machine: serde_json::Value = serde_json::from_slice(&fs::read(&machine_path).unwrap()).unwrap();
-    machine["Config"]["Labels"].as_object_mut().unwrap().remove("io.enclo.instance-volumes");
+    let mut machine: serde_json::Value =
+        serde_json::from_slice(&fs::read(&machine_path).unwrap()).unwrap();
+    machine["Config"]["Labels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.enclo.instance-volumes");
     fs::write(&machine_path, serde_json::to_vec(&machine).unwrap()).unwrap();
-    fs::write(&path, format!("{base}[[instance_volumes]]
+    fs::write(
+        &path,
+        format!(
+            "{base}[[instance_volumes]]
 name='home'
 target={{home=true}}
 [instance_volumes.init]
 command='echo once >> count'
-"),
-    ).unwrap();
+"
+        ),
+    )
+    .unwrap();
     let migrated = f.ok(&["host", "start", "dev"]);
     assert_eq!(old["container_id"], migrated["container_id"]);
     assert_eq!(old["home"], migrated["home"]);
     assert_eq!(old["instance_volumes"], migrated["instance_volumes"]);
-    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "once
-");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("home/count")).unwrap(),
+        "once
+"
+    );
     let recreated = f.ok(&["host", "recreate", "dev", "--force"]);
     assert_eq!(old["home"], recreated["home"]);
-    assert_eq!(fs::read_to_string(f.dir.join("home/count")).unwrap(), "once
-");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("home/count")).unwrap(),
+        "once
+"
+    );
 }
 
 #[test]
 fn volume_declarations_reject_ambiguous_mappings_and_duplicate_names_before_podman() {
-    for mapping in ["/data", "cache", ":/data", "cache:", "cache:relative", "cache:/data:", "cache:/data:rw:extra",
+    for mapping in [
+        "/data",
+        "cache",
+        ":/data",
+        "cache:",
+        "cache:relative",
+        "cache:/data:",
+        "cache:/data:rw:extra",
     ] {
         let f = Fixture::new();
-        fs::write(f.dir.join("config/hosts/dev.toml"),
-            format!("[container]
+        fs::write(
+            f.dir.join("config/hosts/dev.toml"),
+            format!(
+                "[container]
 image='fixture:latest'
 volumes=[{mapping:?}]
 [ssh]
 user='dev'
-"),
-        ).unwrap();
-        assert!(!f.run(&["host", "start", "dev"]).status.success(), "{mapping}");
+"
+            ),
+        )
+        .unwrap();
+        assert!(
+            !f.run(&["host", "start", "dev"]).status.success(),
+            "{mapping}"
+        );
         assert!(!f.dir.join("calls").exists(), "{mapping}");
     }
     for declarations in [
@@ -1269,15 +1366,22 @@ name='data'
 target={path='/data/../etc'}",
     ] {
         let f = Fixture::new();
-        fs::write(f.dir.join("config/hosts/dev.toml"),
-            format!("[container]
+        fs::write(
+            f.dir.join("config/hosts/dev.toml"),
+            format!(
+                "[container]
 image='fixture:latest'
 [ssh]
 user='dev'
 {declarations}
-"),
-        ).unwrap();
-        assert!(!f.run(&["host", "start", "dev"]).status.success(), "{declarations}");
+"
+            ),
+        )
+        .unwrap();
+        assert!(
+            !f.run(&["host", "start", "dev"]).status.success(),
+            "{declarations}"
+        );
         assert!(!f.dir.join("calls").exists(), "{declarations}");
     }
 }
@@ -1303,12 +1407,18 @@ command='echo partial >> count; exit 42'
     let volume = stopped["instance_volumes"][0]["volume"].as_str().unwrap();
     let data = f.dir.join(format!("data-{volume}"));
     assert!(!data.join(".enclo-init/central").exists());
-    fs::write(&path, config.replace("echo partial >> count; exit 42", "echo success >> count"),
-    ).unwrap();
+    fs::write(
+        &path,
+        config.replace("echo partial >> count; exit 42", "echo success >> count"),
+    )
+    .unwrap();
     f.ok(&["host", "start", "dev"]);
-    assert_eq!(fs::read_to_string(data.join("count")).unwrap(), "partial
+    assert_eq!(
+        fs::read_to_string(data.join("count")).unwrap(),
+        "partial
 success
-");
+"
+    );
 
     for extra in [
         "[[instance_volumes]]
@@ -1319,10 +1429,15 @@ name='other'
 target={path='/data/nested'}",
     ] {
         let f = Fixture::new();
-        fs::write(f.dir.join("config/hosts/dev.toml"), format!("{config}
+        fs::write(
+            f.dir.join("config/hosts/dev.toml"),
+            format!(
+                "{config}
 {extra}
-"),
-        ).unwrap();
+"
+            ),
+        )
+        .unwrap();
         assert!(!f.run(&["host", "start", "dev"]).status.success());
         assert!(!f.dir.join("machine.json").exists());
     }
@@ -1337,7 +1452,13 @@ fn overview_lists_only_running_hosts_and_preserves_partial_results() {
     assert_eq!(empty["sessions"], serde_json::json!([]));
     assert_eq!(empty["errors"], serde_json::json!([]));
     f.ok(&["host", "start", "dev"]);
-    assert_eq!(f.ok(&["status", "--json"])["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        f.ok(&["status", "--json"])["hosts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let text = f.run(&["status"]);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
@@ -1374,15 +1495,25 @@ async fn overview_discovers_live_services_and_sessions_without_profiles() {
         assert_eq!(request, "status");
         stream.write_all(br#"{"status":{"supervisor_running":true,"supervisor_pid":123,"transport_ready":false,"target":"remote","last_error":"SSH disconnected","secrets":{"running":true,"pid":456}},"error":null}"#).await.unwrap();
     });
-    let registration = enclo::session_registry::Registry::resolve(profile, Some(&runtime)).unwrap()
-        .register("remote".into()).unwrap();
+    let registration = enclo::session_registry::Registry::resolve(profile, Some(&runtime))
+        .unwrap()
+        .register("remote".into())
+        .unwrap();
     let id = registration.info.id.clone();
-    let session = tokio::spawn(async move { registration.next_request().await.unwrap(); });
+    let session = tokio::spawn(async move {
+        registration.next_request().await.unwrap();
+    });
     let output = tokio::process::Command::from(f.command(&["status", "--json"]))
-        .output().await.unwrap();
+        .output()
+        .await
+        .unwrap();
     supervisor.await.unwrap();
     session.await.unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(status["services"][0]["connection"], "external");
     assert_eq!(status["services"][0]["transport_ready"], false);
@@ -1404,9 +1535,13 @@ async fn overview_keeps_sessions_when_services_stop_or_time_out() {
         let runtime = f.dir.join("runtime");
         let profile = std::path::Path::new("work.toml");
         let registration = enclo::session_registry::Registry::resolve(profile, Some(&runtime))
-            .unwrap().register("remote".into()).unwrap();
+            .unwrap()
+            .register("remote".into())
+            .unwrap();
         let id = registration.info.id.clone();
-        let session = tokio::spawn(async move { registration.next_request().await.unwrap(); });
+        let session = tokio::spawn(async move {
+            registration.next_request().await.unwrap();
+        });
         let dir = enclo::connection_runtime::directory(profile, Some(&runtime)).unwrap();
         let listener = tokio::net::UnixListener::bind(dir.join("supervisor.sock")).unwrap();
         let supervisor = if stalled {
@@ -1421,9 +1556,13 @@ async fn overview_keeps_sessions_when_services_stop_or_time_out() {
         };
         let started = std::time::Instant::now();
         let output = tokio::process::Command::from(f.command(&["status", "--json"]))
-            .output().await.unwrap();
+            .output()
+            .await
+            .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(8));
-        if let Some(supervisor) = supervisor { supervisor.abort(); }
+        if let Some(supervisor) = supervisor {
+            supervisor.abort();
+        }
         session.await.unwrap();
         assert_eq!(output.status.success(), !stalled);
         let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

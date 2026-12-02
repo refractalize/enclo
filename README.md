@@ -36,7 +36,7 @@ enclo host start dev
 enclo session work
 enclo status
 enclo status --json
-enclo services stop work
+enclo connections stop work
 enclo host stop dev
 ```
 

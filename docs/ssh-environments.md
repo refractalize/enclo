@@ -3,7 +3,7 @@
 This is the guide to the SSH machine backend. Legacy module/daemon commands have
 been removed; see [migration instructions](migrate-ssh-profiles.md).
 `host start/status/list/stop/restart/remove/recreate/volume-init/home-init` use local Podman directly;
-`services` and `session` use OpenSSH. None of these new paths require host
+`connections` and `session` use OpenSSH. None of these new paths require host
 D-Bus, host systemd, or an installed enclo daemon for orchestration. Optional
 desktop services use a host compositor/session bus, and Podman uses its configured
 container/cgroup runtime. See [the agent migration guide](migrate-ssh-profiles.md)
@@ -43,12 +43,12 @@ configuration or grants a workspace permission to select new secrets.
 ./target/debug/enclo status --json
 
 # Named connection profiles
-./target/debug/enclo services start work  # background; waits for readiness
-# Or: ./target/debug/enclo services run work  # foreground
-./target/debug/enclo services status work
-./target/debug/enclo services reload work
-./target/debug/enclo services stop work
-./target/debug/enclo services list
+./target/debug/enclo connections start work  # background; waits for readiness
+# Or: ./target/debug/enclo connections run work  # foreground
+./target/debug/enclo connections status work
+./target/debug/enclo connections reload work
+./target/debug/enclo connections stop work
+./target/debug/enclo connections list
 ./target/debug/enclo session work -- git status
 ./target/debug/enclo sessions list work
 ./target/debug/enclo sessions list
@@ -56,7 +56,7 @@ configuration or grants a workspace permission to select new secrets.
 ./target/debug/enclo sessions stop --connection work --all
 ```
 
-`services list` discovers live supervisors in the runtime root, including unhealthy
+`connections list` discovers live supervisors in the runtime root, including unhealthy
 ones. Global `sessions list` discovers live session owners across connections, even
 when services are stopped or profile files are absent. Global results include a
 `connection` field. An unqualified `sessions stop ID` resolves that live owner by
@@ -72,12 +72,12 @@ with the current configuration and local image. Both preserve named volumes and
 the host SSH identity; running machines require `--force`.
 
 A connection's `[target]` accepts exactly one of `ssh = "host-alias"` or
-`host = "dev"`. `services run` starts/provisions a managed machine if needed.
+`host = "dev"`. `connections run` starts/provisions a managed machine if needed.
 `session` ensures services are ready before opening its independent SSH connection.
 If no supervisor is running it calls the background-start path, which also starts
 or provisions a managed container if needed. Concurrent sessions serialize startup;
 an existing unhealthy supervisor is reconnected. A changed loaded connection profile
-still requires explicit `services reload`. Startup failures prevent the remote
+still requires explicit `connections reload`. Startup failures prevent the remote
 command from executing. Session exit leaves services and the machine running.
 External machines are contacted over SSH; their lifecycle is not managed.
 
@@ -94,12 +94,12 @@ export ENCLO_CONFIG_DIR="$PWD/examples/ssh-machine"
 export ENCLO_RUNTIME_DIR="$PWD/.enclo-runtime"
 export ENCLO_STATE_DIR="$PWD/.enclo-state"
 ./target/debug/enclo host start dev
-./target/debug/enclo services run work      # foreground; leave this running
+./target/debug/enclo connections run work      # foreground; leave this running
 # In another terminal with the same environment:
 ./target/debug/enclo session work -- uname -a
-./target/debug/enclo services list
+./target/debug/enclo connections list
 ./target/debug/enclo sessions list
-./target/debug/enclo services stop work
+./target/debug/enclo connections stop work
 ./target/debug/enclo host stop dev
 ```
 
@@ -151,7 +151,7 @@ podman build --build-arg DEV_UID="$(id -u)" \
   -t localhost/enclo-systemd-test:latest \
   -f examples/ssh-machine/Containerfile.systemd examples/ssh-machine
 ./target/debug/enclo host start systemd
-./target/debug/enclo services run work-systemd
+./target/debug/enclo connections run work-systemd
 # In another terminal with the same config/runtime environment:
 ./target/debug/enclo session work-systemd -- sudo systemctl status enclo-sshd
 ```
@@ -227,7 +227,7 @@ State-root precedence is `--state-dir`, nonempty `ENCLO_STATE_DIR`,
 `$XDG_STATE_HOME/enclo`, then `~/.local/state/enclo`. Like the config/runtime
 overrides, the explicit flag and enclo environment variable name an application
 root, with no extra `enclo` component. The flag is global and applies to local
-machine access from `host`, `services run/reload`, and `session`.
+machine access from `host`, `connections run/reload`, and `session`.
 A running supervisor retains the state root with which it was launched.
 
 State is scoped by the same canonical-config-root hash used in Podman names,
@@ -262,7 +262,7 @@ There is no automatic identity purge.
 Only disposable data lives in the runtime root. After stopping services and
 closing tracked sessions, that root can be removed while the container keeps
 running: its bootstrap bind mount now comes from persistent state. The next
-start/services run rebuilds runtime files using the existing identity and pins.
+start/connections run rebuilds runtime files using the existing identity and pins.
 Session endpoint resolution can also regenerate its SSH config from persistent
 state. Do not delete live connection control sockets while supervisors or sessions
 are running; use their stop commands first.
@@ -312,20 +312,20 @@ The secrets configuration uses the existing schema and keeps the same backend
 routes, confirmation, caching, socket access policy, and proxy injection rules.
 No raw/unrestricted store socket is exposed. `secrets.socket.enabled` and
 `proxy.enabled` independently control which transports are created. The service
-uses a private copy of the loaded policy; edits take effect through `services
+uses a private copy of the loaded policy; edits take effect through `connections
 reload`, not behind the supervisor's back.
 
 Build the host server and optional target-compatible client alongside enclo:
 
 ```sh
 cargo build -p enclo -p enclo-secrets -p enclo-container-client --offline
-./target/debug/enclo services run work
+./target/debug/enclo connections run work
 # Another terminal:
 ./target/debug/enclo session work -- enclo get ALLOWED_SECRET
 ./target/debug/enclo session work -- enclo proxy -- curl https://example.com
-./target/debug/enclo services status work
-./target/debug/enclo services reload work
-./target/debug/enclo services stop work
+./target/debug/enclo connections status work
+./target/debug/enclo connections reload work
+./target/debug/enclo connections stop work
 ```
 
 The host `enclo-secrets` binary is resolved beside the running enclo binary, then
@@ -559,7 +559,7 @@ Build without installing, then keep the first command running in its terminal:
 
 ```sh
 cargo build -p enclo --offline
-./target/debug/enclo services run --profile /path/to/connection.toml
+./target/debug/enclo connections run --profile /path/to/connection.toml
 ```
 
 ### Logging
@@ -580,7 +580,7 @@ startup reports an error with the file-mode override if it cannot connect.
 `RUST_LOG` continues to control Rust diagnostic verbosity.
 
 ```sh
-ENCLO_LOG_TARGET=file enclo services start work
+ENCLO_LOG_TARGET=file enclo connections start work
 # Or configure the environment for the whole development shell:
 export ENCLO_LOG_TARGET=file
 ```
@@ -599,26 +599,26 @@ and credential-provider stdout remain separate from diagnostic logging. Containe
 journals are not forwarded by this setting. The workspace test task and local
 machine smoke test explicitly select file mode.
 
-`services run` runs the supervisor in the foreground. `services start` launches
+`connections run` runs the supervisor in the foreground. `connections start` launches
 that same supervisor in a new background session and waits for a private startup
 acknowledgement before returning status JSON. Diagnostics go to the journal by
 default on Linux; see logging below. Readiness includes
 machine provisioning, configured services and all SSH forwards. A stale ready
 file cannot make startup succeed. Duplicate starts fail without replacing the
-existing supervisor; use `services status` or `services reload` instead.
+existing supervisor; use `connections status` or `connections reload` instead.
 
 ```sh
-./target/debug/enclo services start work
-./target/debug/enclo services start --profile /path/to/work.toml --timeout-secs 900
-./target/debug/enclo services status work
-./target/debug/enclo services stop work
+./target/debug/enclo connections start work
+./target/debug/enclo connections start --profile /path/to/work.toml --timeout-secs 900
+./target/debug/enclo connections status work
+./target/debug/enclo connections stop work
 ```
 
 To replace a running supervisor with the current Enclo executable:
 
 ```sh
-enclo services restart work
-enclo services restart --profile /path/to/work.toml --timeout-secs 900
+enclo connections restart work
+enclo connections restart --profile /path/to/work.toml --timeout-secs 900
 ```
 
 `restart` validates the connection profile, stops the old supervisor, waits for
@@ -691,14 +691,14 @@ replayed. Shell exits alone never disconnect services. Command exit codes are
 preserved.
 
 If the transport fails after startup, the supervisor stays alive and reports an
-unhealthy transport. Use `services reload` to reconnect. SSH keepalives detect
+unhealthy transport. Use `connections reload` to reconnect. SSH keepalives detect
 otherwise silent connection loss. Existing
 shells have their own SSH connections and do not need to migrate when services
 restart. Loss of the machine itself can still end those shell connections.
 
 ### Listing and stopping sessions
 
-These commands work whether or not `services run` is running:
+These commands work whether or not `connections run` is running:
 
 ```sh
 ./target/debug/enclo sessions --profile /path/to/connection.toml list
@@ -730,12 +730,12 @@ Within a runtime root, profiles with the same filename address the same connecti
 use distinct names for distinct connections.
 
 ```sh
-./target/debug/enclo services --profile /path/to/dev.toml status
-./target/debug/enclo services --profile /path/to/dev.toml reload
-./target/debug/enclo services --profile /path/to/dev.toml stop
+./target/debug/enclo connections --profile /path/to/dev.toml status
+./target/debug/enclo connections --profile /path/to/dev.toml reload
+./target/debug/enclo connections --profile /path/to/dev.toml stop
 ```
 
-`services run` runs in the foreground. `services start` launches a detached
+`connections run` runs in the foreground. `connections start` launches a detached
 supervisor, and `session` starts one when needed. There is no global daemon. A second supervisor for the same name is rejected. `stop` closes services
 and exits the supervisor; shells remain running. A stopped supervisor cannot
 receive requests, so start it again with the CLI. `status` reports a stopped
@@ -796,7 +796,7 @@ mkdir -p .enclo-config/connections .enclo-config/hosts
 export ENCLO_RUNTIME_DIR="$PWD/.enclo-runtime"
 export ENCLO_CONFIG_DIR="$PWD/.enclo-config"
 # Put the work profile in .enclo-config/connections/work.toml.
-./target/debug/enclo services run work
+./target/debug/enclo connections run work
 # Another terminal with the same variable:
 ./target/debug/enclo session work
 ./target/debug/enclo sessions list
@@ -1142,8 +1142,8 @@ workflow requires them. The source bus defaults to `DBUS_SESSION_BUS_ADDRESS`,
 with an optional explicit Unix address for a private bus. This changes only the
 proxy's source, not Podman's environment. One connection at a time may own a
 machine's desktop services; a second owner fails without disturbing the first.
-`services status` reports `desktop_running`; a proxy failure marks services
-unhealthy and `services reload` retries them.
+`connections status` reports `desktop_running`; a proxy failure marks services
+unhealthy and `connections reload` retries them.
 
 Persistent machine state now additionally contains:
 

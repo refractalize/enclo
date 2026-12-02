@@ -256,7 +256,7 @@ impl Runtime {
     }
     fn check_directory(&self) -> Result<()> {
         let meta = fs::symlink_metadata(&self.dir)
-            .context("services are not started; run enclo services run --profile <file> first")?;
+            .context("services are not started; run enclo connections run --profile <file> first")?;
         ensure!(
             meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
             "connection runtime directory must be owned by you with mode 0700"
@@ -284,7 +284,7 @@ impl Runtime {
         self.check_directory()?;
         ensure!(
             self.dir.join("ready").is_file(),
-            "services are not ready; run enclo services run --profile <file> first"
+            "services are not ready; run enclo connections run --profile <file> first"
         );
         ensure!(
             fs::read_to_string(self.dir.join("ready"))? == profile_revision(profile)?,
@@ -301,7 +301,7 @@ impl Runtime {
             .context("launch ssh for transport check; ensure OpenSSH is available on PATH")?;
         ensure!(
             output.status.success(),
-            "service transport is unavailable; run enclo services run --profile <file> first"
+            "service transport is unavailable; run enclo connections run --profile <file> first"
         );
         Ok(())
     }

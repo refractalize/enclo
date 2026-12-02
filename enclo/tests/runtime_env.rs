@@ -24,7 +24,7 @@ fn runtime_override_precedence_applies_to_services_and_sessions() {
     fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
     // This deliberately invalid root makes selecting the wrong path observable.
     fs::set_permissions(bad.join("enclo"), fs::Permissions::from_mode(0o755)).unwrap();
-    for action in ["services", "sessions"] {
+    for action in ["connections", "sessions"] {
         for (flag, env, xdg, succeeds) in [
             (None, Some(good.as_os_str()), &bad, true),
             (Some(&good), Some(bad.as_os_str()), &bad, true),
@@ -94,16 +94,12 @@ fn config_override_is_an_application_root_and_flag_wins() {
         (None, Some(std::ffi::OsStr::new("")), Some(&xdg), true),
         (None, None, None, true),
     ] {
-        for command in ["services", "host"] {
+        for command in ["connections", "host"] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
             cmd.env("ENCLO_LOG_TARGET", "file");
             cmd.args([
                 command,
-                if command == "host" {
-                    "start"
-                } else {
-                    "run"
-                },
+                if command == "host" { "start" } else { "run" },
                 "work",
             ])
             .env("HOME", &home)
@@ -121,7 +117,7 @@ fn config_override_is_an_application_root_and_flag_wins() {
             let output = cmd.output().unwrap();
             assert!(!output.status.success());
             let error = String::from_utf8_lossy(&output.stderr);
-            let expected = if command == "services" {
+            let expected = if command == "connections" {
                 "must contain"
             } else {
                 "missing field `image`"
@@ -153,27 +149,40 @@ fn missing_session_profile_names_the_selected_configuration_path() {
 #[test]
 fn logging_override_is_validated_without_polluting_command_output() {
     let fixture = Fixture(std::env::temp_dir().join(format!(
-        "enclo-logging-env-{}-{:x}", std::process::id(), rand_core::OsRng.next_u64()
+        "enclo-logging-env-{}-{:x}",
+        std::process::id(),
+        rand_core::OsRng.next_u64()
     )));
     let output = Command::new(env!("CARGO_BIN_EXE_enclo"))
-        .args(["services", "list"])
+        .args(["connections", "list"])
         .env("ENCLO_RUNTIME_DIR", &fixture.0)
         .env("ENCLO_LOG_TARGET", "file")
-        .output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value, serde_json::json!([]));
     let output = Command::new(env!("CARGO_BIN_EXE_enclo"))
-        .args(["services", "list"])
+        .args(["connections", "list"])
         .env("ENCLO_RUNTIME_DIR", &fixture.0)
         .env("ENCLO_LOG_TARGET", "invalid")
-        .output().unwrap();
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ENCLO_LOG_TARGET must be journal or file"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("ENCLO_LOG_TARGET must be journal or file"));
     assert!(!fixture.0.exists());
     // Help is usable even when logging is misconfigured or unavailable.
     assert!(Command::new(env!("CARGO_BIN_EXE_enclo"))
-        .arg("--help").env("ENCLO_LOG_TARGET", "invalid")
-        .output().unwrap().status.success());
+        .arg("--help")
+        .env("ENCLO_LOG_TARGET", "invalid")
+        .output()
+        .unwrap()
+        .status
+        .success());
 }
