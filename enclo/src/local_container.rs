@@ -23,7 +23,10 @@ struct Config {
     ssh: Ssh,
     #[serde(default)]
     systemd: Systemd,
-    #[serde(default, skip_serializing_if = "instance_volumes::HomeConfig::disabled")]
+    #[serde(
+        default,
+        skip_serializing_if = "instance_volumes::HomeConfig::disabled"
+    )]
     home: instance_volumes::HomeConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instance_volumes: Vec<instance_volumes::InstanceVolume>,
@@ -333,7 +336,9 @@ impl LocalContainer {
                 "container bootstrap is not in this persistent state directory; use its original --state-dir or enclo host recreate to migrate"
             );
         }
-        let volumes = self.plan_instance_volumes(&config, existing.as_ref()).await?;
+        let volumes = self
+            .plan_instance_volumes(&config, existing.as_ref())
+            .await?;
         if existing.is_none() {
             self.prepare_instance_volumes(&config, &volumes).await?;
         }
@@ -390,13 +395,18 @@ impl LocalContainer {
             ));
             for spec in &volumes {
                 let mount = &spec.mount;
-                cmd.arg("--volume").arg(format!("{}:{}:nocopy", mount.volume, mount.path));
+                cmd.arg("--volume")
+                    .arg(format!("{}:{}:nocopy", mount.volume, mount.path));
                 if config.home.enabled && spec.name == "home" {
-                    cmd.arg("--label").arg(format!("io.enclo.home={}", serde_json::to_string(mount)?));
+                    cmd.arg("--label")
+                        .arg(format!("io.enclo.home={}", serde_json::to_string(mount)?));
                 }
             }
             if !volumes.is_empty() {
-                cmd.arg("--label").arg(format!("io.enclo.instance-volumes={}", serde_json::to_string(&volumes)?));
+                cmd.arg("--label").arg(format!(
+                    "io.enclo.instance-volumes={}",
+                    serde_json::to_string(&volumes)?
+                ));
             }
             let hostname = match &config.container.hostname {
                 Some(hostname) => hostname.clone(),
@@ -568,7 +578,8 @@ impl LocalContainer {
         let instance = self.state.join("instances").join(id);
         private_dir(&self.state.join("instances"))?;
         private_dir(&instance)?;
-        self.initialize_instance_volumes(&config, &volumes, &value).await?;
+        self.initialize_instance_volumes(&config, &volumes, &value)
+            .await?;
         self.initialize_container(&config, &value, false).await?;
         let known_hosts = instance.join("known_hosts");
         let pinned = format!("enclo-{id} {} {}\n", parts[0], parts[1]);
@@ -635,6 +646,17 @@ impl LocalContainer {
             .inspect()
             .await?
             .context("container disappeared during resolution")?;
+        if let Some(web) = &mut profile.services.web {
+            if web.namespace.is_none() {
+                web.namespace = Some(
+                    value
+                        .pointer("/Config/Hostname")
+                        .and_then(|v| v.as_str())
+                        .context("inspect running container hostname")?
+                        .to_ascii_lowercase(),
+                );
+            }
+        }
         self.resolve_features(&value, profile)?;
         Ok(())
     }

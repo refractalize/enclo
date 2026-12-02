@@ -171,7 +171,7 @@ fn snapshot(path: &Path, services: &SshServices, error: &Option<String>) -> Resu
         secrets: services
             .host
             .as_ref()
-            .map(host_services::HostServices::status),
+            .and_then(host_services::HostServices::status),
     })
 }
 async fn reload(
@@ -184,6 +184,9 @@ async fn reload(
     // Validate completely before disturbing the currently working transport.
     let mut desired = ConnectionProfile::load(path)?;
     let revision = profile_revision(&desired)?;
+    if let Some(web) = &desired.services.web {
+        web.preflight().await?;
+    }
     desired
         .resolve_host(config_root, root, state_root, true)
         .await?;
@@ -192,10 +195,18 @@ async fn reload(
     let old_prepared = services.prepared.clone();
     let old = services.profile.clone();
     services.stop().await?;
+    let previous_sites = services.persistent_sites.clone();
+    if old.target.ssh != desired.target.ssh
+        || old.target.config != desired.target.config
+        || old.services.web != desired.services.web
+    {
+        services.persistent_sites.clear();
+    }
     services.profile = desired;
     services.source_revision = Some(revision);
     services.prepared = prepared;
     if let Err(error) = services.ensure_ready().await {
+        services.persistent_sites = previous_sites;
         services.profile = old;
         services.source_revision = old_revision;
         services.prepared = old_prepared;
@@ -235,6 +246,7 @@ async fn run_inner(
     tokio::pin!(signal);
     let prepared = tokio::select! {
         result = async {
+            if let Some(web) = &profile.services.web { web.preflight().await?; }
             profile.resolve_host(config_root, root, state_root, true).await?;
             host_services::Prepared::load(&profile, &runtime.dir).await
         } => result?,
@@ -249,6 +261,8 @@ async fn run_inner(
         owns_socket: false,
         prepared,
         host: None,
+        web: None,
+        persistent_sites: BTreeMap::new(),
         source_revision,
         desktop: None,
     };

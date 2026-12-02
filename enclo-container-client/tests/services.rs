@@ -301,3 +301,50 @@ fn installer_preserves_unmanaged_client_and_rejects_unsafe_settings() {
         .status
         .success());
 }
+
+#[test]
+fn component_commands_use_the_selected_generation_and_preserve_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    let generation = generation();
+    let commands = generation.path().join("commands");
+    fs::create_dir(&commands).unwrap();
+    let executable = commands.join("enclo-example");
+    fs::write(&executable, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(install(home.path(), "work", generation.path())
+        .status
+        .success());
+    let run = command(home.path())
+        .args([
+            "--connection",
+            "work",
+            "example",
+            "two words",
+            "--",
+            "-x",
+            "",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(run.stdout, b"<two words>\n<-->\n<-x>\n<>\n");
+    let help = command(home.path())
+        .args(["--connection=work", "--help"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(help.stdout)
+        .unwrap()
+        .contains("Available commands: example"));
+    let unavailable = command(home.path())
+        .args(["--connection", "work", "get", "TOKEN"])
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success());
+    assert!(String::from_utf8(unavailable.stderr)
+        .unwrap()
+        .contains("does not provide get"));
+}

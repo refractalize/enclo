@@ -19,6 +19,7 @@ BINARIES=(
     enclo-secret-store-codex
     enclo-secrets
     enclo-container-client
+    enclo-web
     enclo-aws-credentials
 )
 LINUX_BINARIES=()
@@ -26,7 +27,7 @@ case "$PLATFORM" in
     Linux) ;;
     Darwin)
         BINARIES+=(enclo-secret-store-keychain enclo-secret-approve-macos)
-        LINUX_BINARIES+=(enclo-container-client enclo-aws-credentials)
+        LINUX_BINARIES+=(enclo-container-client enclo-web enclo-aws-credentials)
         ;;
     *) echo "Unsupported host platform: $PLATFORM" >&2; exit 1 ;;
 esac

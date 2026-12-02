@@ -8,8 +8,19 @@ use tokio::io::AsyncWriteExt;
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub secrets: Option<SecretsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_binary: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<web::Config>,
     #[serde(default)]
     pub agent_skills: AgentSkillsConfig,
+}
+impl ServiceConfig {
+    pub fn client(&self) -> Option<&PathBuf> {
+        self.client_binary
+            .as_ref()
+            .or_else(|| self.secrets.as_ref()?.client_binary.as_ref())
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -179,7 +190,7 @@ pub struct Status {
 }
 
 pub struct HostServices {
-    prepared: Prepared,
+    prepared: Option<Prepared>,
     dir: PathBuf,
     child: Option<Child>,
     group: Option<i32>,
@@ -200,7 +211,7 @@ impl Drop for HostServices {
     }
 }
 impl HostServices {
-    pub fn new(prepared: Prepared, root: &Path) -> Result<Self> {
+    pub fn new(prepared: Option<Prepared>, root: &Path) -> Result<Self> {
         let dir = root
             .canonicalize()?
             .join(format!("hs-{:08x}", rand_core::OsRng.next_u32()));
@@ -221,49 +232,52 @@ impl HostServices {
             settings: BTreeMap::new(),
         })
     }
-    pub fn status(&self) -> Status {
-        Status {
+    pub fn status(&self) -> Option<Status> {
+        let prepared = self.prepared.as_ref()?;
+        Some(Status {
             running: self.child.as_ref().and_then(Child::id).is_some(),
             pid: self.child.as_ref().and_then(Child::id),
-            socket_enabled: self.prepared.socket_enabled,
-            proxy_enabled: self.prepared.proxy_enabled,
+            socket_enabled: prepared.socket_enabled,
+            proxy_enabled: prepared.proxy_enabled,
             host_proxy: self.proxy_addr.clone(),
             remote_directory: self.remote.clone(),
-            remote_proxy_port: self
-                .prepared
+            remote_proxy_port: prepared
                 .proxy_enabled
-                .then_some(self.prepared.config.remote_proxy_port),
-            policy_revision: format!("{:x}", Sha256::digest(self.prepared.snapshot.as_bytes())),
-        }
+                .then_some(prepared.config.remote_proxy_port),
+            policy_revision: format!("{:x}", Sha256::digest(prepared.snapshot.as_bytes())),
+        })
     }
     pub fn exited(&mut self) -> Result<bool> {
         Ok(match &mut self.child {
             Some(child) => child.try_wait()?.is_some(),
-            None => true,
+            None => self.prepared.is_some(),
         })
     }
     pub async fn start(&mut self) -> Result<()> {
+        let Some(prepared) = self.prepared.as_ref() else {
+            return Ok(());
+        };
         let policy = self.dir.join("config.toml");
-        private_write(&policy, self.prepared.snapshot.as_bytes())?;
-        let mut cmd = Command::new(&self.prepared.binary);
+        private_write(&policy, prepared.snapshot.as_bytes())?;
+        let mut cmd = Command::new(&prepared.binary);
         cmd.args(["serve", "--config"])
             .arg(policy)
             .arg("--socket")
             .arg(self.dir.join("sock"))
             .arg("--ready-file")
             .arg(self.dir.join("ready"))
-            .current_dir(&self.prepared.source_dir)
+            .current_dir(&prepared.source_dir)
             .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::null());
-        let listener = if self.prepared.proxy_enabled {
+        let listener = if prepared.proxy_enabled {
             let password = format!(
                 "{:016x}{:016x}",
                 rand_core::OsRng.next_u64(),
                 rand_core::OsRng.next_u64()
             );
             let output = checked(
-                Command::new(&self.prepared.binary)
+                Command::new(&prepared.binary)
                     .args(["generate-basic-auth", "enclo"])
                     .env("ENCLO_PROXY_PASSWORD", &password),
             )
@@ -298,6 +312,7 @@ impl HostServices {
         self.group = child.id().map(|id| id as i32);
         self.child = Some(child);
         drop(listener);
+        let socket_enabled = prepared.socket_enabled;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             ensure!(
@@ -305,7 +320,7 @@ impl HostServices {
                 "host secrets service exited; inspect service diagnostics"
             );
             if self.dir.join("ready").exists()
-                && (!self.prepared.socket_enabled
+                && (!socket_enabled
                     || tokio::net::UnixStream::connect(self.dir.join("sock"))
                         .await
                         .is_ok())
@@ -339,56 +354,72 @@ impl HostServices {
         self.remote = Some(dir.clone());
         let mut forwards = Vec::new();
         let mut settings = BTreeMap::new();
-        if self.prepared.socket_enabled {
+        if profile.services.web.is_some() {
+            let path = format!("{dir}/web.sock");
+            let local = self.dir.parent().unwrap().join("web-control");
             forwards.push(Forward {
                 direction: Direction::Remote,
-                spec: format!("{dir}/secrets.sock:{}", self.dir.join("sock").display()),
+                spec: format!("{path}:{}", local.display()),
             });
+            settings.insert("ENCLO_WEB_SOCKET".into(), path);
         }
-        settings.insert("ENCLO_SECRETS_SOCKET".into(), format!("{dir}/secrets.sock"));
-        if let Some(address) = &self.proxy_addr {
-            let port = self.prepared.config.remote_proxy_port;
-            forwards.push(Forward {
-                direction: Direction::Remote,
-                spec: format!("127.0.0.1:{port}:{address}"),
-            });
-            let proxy = format!(
-                "http://enclo:{}@127.0.0.1:{port}",
-                self.password.as_ref().unwrap()
-            );
-            settings.insert("ENCLO_PROXY".into(), proxy.clone());
-            if matches!(self.prepared.config.proxy_mode, ProxyMode::Implicit) {
-                for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-                    settings.insert(name.into(), proxy.clone());
+        if let Some(prepared) = &self.prepared {
+            if prepared.socket_enabled {
+                forwards.push(Forward {
+                    direction: Direction::Remote,
+                    spec: format!("{dir}/secrets.sock:{}", self.dir.join("sock").display()),
+                });
+            }
+            settings.insert("ENCLO_SECRETS_SOCKET".into(), format!("{dir}/secrets.sock"));
+            if let Some(address) = &self.proxy_addr {
+                let port = prepared.config.remote_proxy_port;
+                forwards.push(Forward {
+                    direction: Direction::Remote,
+                    spec: format!("127.0.0.1:{port}:{address}"),
+                });
+                let proxy = format!(
+                    "http://enclo:{}@127.0.0.1:{port}",
+                    self.password.as_ref().unwrap()
+                );
+                settings.insert("ENCLO_PROXY".into(), proxy.clone());
+                if matches!(prepared.config.proxy_mode, ProxyMode::Implicit) {
+                    for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                        settings.insert(name.into(), proxy.clone());
+                    }
                 }
+                let ca = prepared
+                    .ca
+                    .as_ref()
+                    .context("proxy CA certificate is required")?;
+                remote(
+                    profile,
+                    &format!("umask 077; cat > {}", quote(&format!("{dir}/ca.pem"))),
+                    ca,
+                )
+                .await?;
+                // Retain normal public trust; scope the extra CA to enclo sessions.
+                remote(profile, &format!("umask 077; : > '{dir}/ca-bundle.pem'; for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do if [ -r \"$f\" ]; then cat \"$f\" > '{dir}/ca-bundle.pem'; break; fi; done; printf '\\n' >> '{dir}/ca-bundle.pem'; cat '{dir}/ca.pem' >> '{dir}/ca-bundle.pem'"), &[]).await?;
+                for name in [
+                    "SSL_CERT_FILE",
+                    "REQUESTS_CA_BUNDLE",
+                    "CURL_CA_BUNDLE",
+                    "GIT_SSL_CAINFO",
+                    "AWS_CA_BUNDLE",
+                ] {
+                    settings.insert(name.into(), format!("{dir}/ca-bundle.pem"));
+                }
+                settings.insert("NODE_EXTRA_CA_CERTS".into(), format!("{dir}/ca.pem"));
             }
-            let ca = self
-                .prepared
-                .ca
-                .as_ref()
-                .context("proxy CA certificate is required")?;
-            remote(
-                profile,
-                &format!("umask 077; cat > {}", quote(&format!("{dir}/ca.pem"))),
-                ca,
-            )
-            .await?;
-            // Retain normal public trust; scope the extra CA to enclo sessions.
-            remote(profile, &format!("umask 077; : > '{dir}/ca-bundle.pem'; for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do if [ -r \"$f\" ]; then cat \"$f\" > '{dir}/ca-bundle.pem'; break; fi; done; printf '\\n' >> '{dir}/ca-bundle.pem'; cat '{dir}/ca.pem' >> '{dir}/ca-bundle.pem'"), &[]).await?;
-            for name in [
-                "SSL_CERT_FILE",
-                "REQUESTS_CA_BUNDLE",
-                "CURL_CA_BUNDLE",
-                "GIT_SSL_CAINFO",
-                "AWS_CA_BUNDLE",
-            ] {
-                settings.insert(name.into(), format!("{dir}/ca-bundle.pem"));
-            }
-            settings.insert("NODE_EXTRA_CA_CERTS".into(), format!("{dir}/ca.pem"));
         }
-        if let Some(binary) = &self.prepared.config.client_binary {
+        if let Some(binary) = profile.services.client() {
             let bytes = fs::read(binary).context("read target-compatible container client")?;
-            remote(profile, &format!("umask 077; mkdir '{dir}/bin'; cat > '{dir}/bin/enclo'; chmod 700 '{dir}/bin/enclo'"), &bytes).await?;
+            remote(profile, &format!("umask 077; mkdir '{dir}/bin' '{dir}/commands' && cat > '{dir}/bin/enclo' && chmod 700 '{dir}/bin/enclo'"), &bytes).await?;
+            if profile.services.secrets.is_some() {
+                remote(profile, &format!("cd '{dir}/commands' && for cmd in get run proxy auth aws-credentials; do ln ../bin/enclo enclo-$cmd || exit 1; done"), &[]).await?;
+            }
+            if let Some(web) = &profile.services.web {
+                remote(profile, &format!("umask 077; cat > '{dir}/commands/enclo-web' && chmod 700 '{dir}/commands/enclo-web' && '{dir}/commands/enclo-web' --help >/dev/null"), &fs::read(&web.binary)?).await?;
+            }
             remote(
                 profile,
                 &format!("'{dir}/bin/enclo' --help >/dev/null"),
@@ -401,7 +432,7 @@ impl HostServices {
         for (name, value) in &settings {
             env.push_str(&format!("export {name}={}\n", quote(value)));
         }
-        if self.prepared.config.client_binary.is_some() {
+        if profile.services.client().is_some() {
             env.push_str(&format!(
                 "export ENCLO_CONNECTION={}\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
                 quote(&self.connection_name)
@@ -417,7 +448,7 @@ impl HostServices {
         Ok(forwards)
     }
     pub async fn publish(&self, profile: &ConnectionProfile) -> Result<()> {
-        if self.prepared.config.client_binary.is_some() {
+        if profile.services.client().is_some() {
             let dir = self
                 .remote
                 .as_ref()
@@ -463,7 +494,7 @@ impl HostServices {
         self.child = None;
         self.password = None;
         if let Some(dir) = self.remote.take() {
-            if self.prepared.config.client_binary.is_some() {
+            if profile.services.client().is_some() {
                 if let Err(error) = remote(
                     profile,
                     &format!(

@@ -290,6 +290,10 @@ shutdown a running services supervisor detects transport loss and remains
 available with an unhealthy status; stop it or reload after restarting the machine.
 Automatic dependent-supervisor shutdown is not implemented yet.
 
+## Web publishing
+
+The optional web service publishes HTTP applications on target loopback through host-local Caddy URLs. The connection supervisor manages the SSH forwards and process-owned leases. See [web publishing](web-publishing.md) for the connection profile and Caddy setup.
+
 ## Managed secrets and proxy services
 
 The connection supervisor now owns the host `enclo-secrets` process and its

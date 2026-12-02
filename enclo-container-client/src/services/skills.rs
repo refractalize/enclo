@@ -13,6 +13,35 @@ pub(super) fn reconcile(
     connection: &str,
     replacement: Option<&Settings>,
 ) -> Result<()> {
+    for (name, body, manifest) in [
+        ("enclo", SKILL, "installed-skills.json"),
+        (
+            "enclo-web",
+            include_str!("../../skills/enclo-web/SKILL.md"),
+            "installed-web-skills.json",
+        ),
+    ] {
+        reconcile_skill(home, root, connection, replacement, name, body, manifest)?;
+    }
+    Ok(())
+}
+fn reconcile_skill(
+    home: &Path,
+    root: &Path,
+    connection: &str,
+    replacement: Option<&Settings>,
+    skill: &str,
+    body: &str,
+    manifest: &str,
+) -> Result<()> {
+    let enabled = |settings: &Settings| {
+        if skill == "enclo-web" {
+            settings.env.contains_key("ENCLO_WEB_SOCKET")
+        } else {
+            !settings.env.contains_key("ENCLO_WEB_SOCKET")
+                || settings.env.contains_key("ENCLO_SECRETS_SOCKET")
+        }
+    };
     let mut desired = BTreeSet::new();
     for entry in fs::read_dir(root.join("connections"))? {
         let entry = entry?;
@@ -23,15 +52,19 @@ pub(super) fn reconcile(
         directory(&entry.path(), true)?;
         let path = entry.path().join("active.json");
         if path.exists() {
-            desired.extend(read(&path)?.skill_directories);
+            let settings = read(&path)?;
+            if enabled(&settings) {
+                desired.extend(settings.skill_directories);
+            }
         }
     }
     let requested: BTreeSet<_> = replacement
+        .filter(|s| enabled(s))
         .into_iter()
         .flat_map(|settings| settings.skill_directories.iter().cloned())
         .collect();
     desired.extend(requested.iter().cloned());
-    let manifest = root.join("installed-skills.json");
+    let manifest = root.join(manifest);
     let mut owned: BTreeMap<String, String> = match fs::symlink_metadata(&manifest) {
         Ok(meta) => {
             ensure!(
@@ -59,7 +92,7 @@ pub(super) fn reconcile(
             continue; // Another connection owns this destination; leave it alone.
         }
         let mut path = home.to_owned();
-        for part in relative.split('/').chain(std::iter::once("enclo")) {
+        for part in relative.split('/').chain(std::iter::once(skill)) {
             path.push(part);
             if desired.contains(relative) || path.symlink_metadata().is_ok() {
                 directory(&path, false)?;
@@ -96,11 +129,11 @@ pub(super) fn reconcile(
         if desired.contains(&relative) && !requested.contains(&relative) {
             continue;
         }
-        let dir = home.join(&relative).join("enclo");
+        let dir = home.join(&relative).join(skill);
         let file = dir.join("SKILL.md");
         if desired.contains(&relative) {
-            atomic(&file, SKILL.as_bytes(), 0o600)?;
-            owned.insert(relative, SKILL.to_owned());
+            atomic(&file, body.as_bytes(), 0o600)?;
+            owned.insert(relative, body.to_owned());
         } else {
             if current.get(&relative).and_then(|v| v.as_deref())
                 == owned.get(&relative).map(|s| s.as_bytes())

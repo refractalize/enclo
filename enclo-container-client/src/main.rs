@@ -8,7 +8,7 @@ mod services;
 mod util;
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 use enclo_backend_protocol::DEFAULT_SECRETS_SOCKET;
 
@@ -20,7 +20,11 @@ fn default_socket() -> PathBuf {
 }
 
 #[derive(Parser)]
-#[command(name = "enclo", about = "enclo container client")]
+#[command(
+    name = "enclo",
+    about = "enclo container client",
+    after_help = "Installed components provide additional commands, including web. Run enclo web --help for publishing options."
+)]
 struct Cli {
     /// Select active services installed for this user (defaults to the only active connection)
     #[arg(long, global = true)]
@@ -31,6 +35,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
     /// Print AWS credential_process JSON using the host credentials provider
     AwsCredentials {
         /// AWS credentials profile to retrieve
@@ -117,16 +123,121 @@ enum AuthCommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::ServiceInstall { name } => {
-            return services::install(&name, serde_json::from_reader(std::io::stdin())?)
+    use std::os::unix::process::CommandExt;
+    let argv: Vec<_> = std::env::args_os().collect();
+    let invoked = std::path::Path::new(&argv[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    // Secrets commands may be installed as hard links to this multicall binary.
+    // The launcher passes only the command's own arguments.
+    let component = invoked
+        .strip_prefix("enclo-")
+        .filter(|_| invoked != "enclo-container-client");
+    let cli = if let Some(name) = component {
+        Cli::parse_from(
+            std::iter::once(argv[0].clone())
+                .chain(std::iter::once(name.into()))
+                .chain(argv[1..].iter().cloned()),
+        )
+    } else {
+        let mut words = &argv[1..];
+        let mut selected = None;
+        if let Some(option) = words.first().and_then(|v| v.to_str()) {
+            if option == "--connection" {
+                selected = Some(
+                    words
+                        .get(1)
+                        .and_then(|v| v.to_str())
+                        .ok_or_else(|| anyhow::anyhow!("--connection requires a name"))?,
+                );
+                words = &words[2..];
+            } else if let Some(name) = option.strip_prefix("--connection=") {
+                selected = Some(name);
+                words = &words[1..];
+            }
         }
-        Command::ServiceRemove { name, generation } => return services::remove(&name, &generation),
-        _ => services::load(cli.connection.as_deref())?,
-    }
+        let name = words.first().and_then(|v| v.to_str()).unwrap_or("--help");
+        match name {
+            "service-install" | "service-remove" => {
+                return manage_install(Cli::parse_from(&argv).command)
+            }
+            _ => {}
+        }
+        // Older built-in commands also accepted a global selector after the verb.
+        let legacy_selector = if selected.is_none()
+            && words.iter().skip(1).take_while(|v| *v != "--").any(|v| {
+                v == "--connection" || v.to_str().is_some_and(|s| s.starts_with("--connection="))
+            }) {
+            Cli::try_parse_from(&argv)
+                .ok()
+                .and_then(|cli| cli.connection)
+        } else {
+            None
+        };
+        let selector = selected.or(legacy_selector.as_deref());
+        let help = matches!(name, "-h" | "--help" | "help");
+        let generation = match services::load(selector) {
+            Err(_) if help && selector.is_none() => None,
+            result => result?,
+        };
+        if let Some(directory) = generation
+            .map(|p| p.join("commands"))
+            .filter(|p| p.is_dir())
+        {
+            if help && words.len() <= 1 {
+                let mut commands = Vec::new();
+                for entry in directory.read_dir()? {
+                    let entry = entry?;
+                    if let Some(cmd) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.strip_prefix("enclo-"))
+                    {
+                        commands.push(cmd.to_string());
+                    }
+                }
+                commands.sort();
+                println!(
+                    "Usage: enclo [--connection NAME] COMMAND [ARGS...]\n\nAvailable commands: {}",
+                    commands.join(", ")
+                );
+                return Ok(());
+            }
+            if name == "help" {
+                words = &words[1..];
+            }
+            let command = words.first().and_then(|v| v.to_str()).unwrap_or("");
+            anyhow::ensure!(
+                !command.is_empty()
+                    && command
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+                "invalid component command"
+            );
+            let path = directory.join(format!("enclo-{command}"));
+            anyhow::ensure!(
+                path.is_file(),
+                "selected connection does not provide {command}"
+            );
+            let mut child = std::process::Command::new(path);
+            child.args(&words[1..]);
+            if name == "help" {
+                child.arg("--help");
+            }
+            return Err(child.exec().into());
+        }
+        // Support standalone use and generations installed before component dispatch.
+        Cli::parse_from(&argv)
+    };
     match cli.command {
-        Command::ServiceInstall { .. } | Command::ServiceRemove { .. } => unreachable!(),
+        Command::ServiceInstall { .. } | Command::ServiceRemove { .. } => {
+            anyhow::bail!("installation requires the launcher")
+        }
+        Command::External(args) => anyhow::bail!(
+            "no active connection provides {}",
+            args[0].to_string_lossy()
+        ),
         Command::AwsCredentials { profile, socket } => {
             aws::run(&socket.unwrap_or_else(default_socket), &profile).await
         }
@@ -166,5 +277,15 @@ async fn main() -> anyhow::Result<()> {
             run::run(socket.unwrap_or_else(default_socket), resolved, cmd).await
         }
         Command::Proxy { env, cmd } => proxy::run(env, &cmd),
+    }
+}
+
+fn manage_install(command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::ServiceInstall { name } => {
+            services::install(&name, serde_json::from_reader(std::io::stdin())?)
+        }
+        Command::ServiceRemove { name, generation } => services::remove(&name, &generation),
+        _ => anyhow::bail!("unknown installation operation"),
     }
 }

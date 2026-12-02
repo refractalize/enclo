@@ -29,6 +29,7 @@ if [[ "$(uname)" == "Darwin" ]]; then
         sh -c 'CARGO_TARGET_DIR=/tmp/build cargo build --release \
                    -p enclo-container-client \
                    -p enclo-aws-credentials && \
+               install -Dm755 /tmp/build/release/enclo-web /output/ && \
                install -Dm755 /tmp/build/release/enclo-container-client /output/ && \
                install -Dm755 /tmp/build/release/enclo-aws-credentials /output/'
 

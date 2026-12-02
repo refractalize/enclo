@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod host_services;
 pub mod service_restart;
 pub mod supervisor;
+mod web;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -92,19 +93,35 @@ impl ConnectionProfile {
                     .context("resolve secrets service configuration/client")?;
             }
         }
+        for file in profile
+            .services
+            .client_binary
+            .iter_mut()
+            .chain(profile.services.web.iter_mut().map(|web| &mut web.binary))
+        {
+            if file.is_relative() {
+                *file = path.parent().unwrap_or(Path::new(".")).join(&*file);
+            }
+            *file = file
+                .canonicalize()
+                .context("resolve target client executable")?;
+        }
         profile.validate()?;
         Ok(profile)
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(web) = &self.services.web {
+            web.validate()?;
+            ensure!(
+                self.services.client().is_some(),
+                "web publishing requires services.client_binary"
+            );
+        }
         if self.services.agent_skills.enabled {
             ensure!(
-                self.services
-                    .secrets
-                    .as_ref()
-                    .and_then(|s| s.client_binary.as_ref())
-                    .is_some(),
-                "services.agent_skills requires services.secrets.client_binary"
+                self.services.client().is_some(),
+                "services.agent_skills requires services.client_binary or services.secrets.client_binary"
             );
             ensure!(
                 !self.services.agent_skills.agents.is_empty(),
@@ -255,8 +272,9 @@ impl Runtime {
         self.dir.join("ssh-control")
     }
     fn check_directory(&self) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.dir)
-            .context("services are not started; run enclo connections run --profile <file> first")?;
+        let meta = fs::symlink_metadata(&self.dir).context(
+            "services are not started; run enclo connections run --profile <file> first",
+        )?;
         ensure!(
             meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
             "connection runtime directory must be owned by you with mode 0700"
@@ -349,6 +367,8 @@ pub struct SshServices {
     owns_socket: bool,
     prepared: Option<host_services::Prepared>,
     host: Option<host_services::HostServices>,
+    web: Option<web::Service>,
+    persistent_sites: BTreeMap<String, u16>,
     source_revision: Option<String>,
     desktop: Option<crate::desktop::Desktop>,
 }
@@ -375,10 +395,17 @@ impl Services for SshServices {
         if self.owns_socket {
             let _ = fs::remove_file(self.runtime.dir.join("ready"));
         }
+        let mut routes_withdrawn = false;
+        if let Some(web) = self.web.take() {
+            (self.persistent_sites, routes_withdrawn) = web.stop().await;
+        }
         if let Some(child) = &mut self.child {
             terminate(child).await?;
         }
         self.child = None;
+        if routes_withdrawn {
+            fs::remove_file(self.runtime.dir.join(web::JOURNAL))?;
+        }
         if let Some(desktop) = &mut self.desktop {
             desktop.stop().await?;
         }
@@ -415,6 +442,7 @@ impl Services for SshServices {
 }
 impl SshServices {
     async fn start(&mut self) -> Result<()> {
+        web::recover(&self.runtime, &self.profile).await?;
         // Under our exclusive lock, stale sockets are safe to remove, but don't
         // steal an orphaned live master left behind by an older supervisor.
         ensure!(
@@ -423,12 +451,14 @@ impl SshServices {
         );
         self.owns_socket = true;
         let _ = fs::remove_file(self.runtime.dir.join("ready"));
+        // A killed supervisor can leave the prior generation's environment pointer.
+        let _ = fs::remove_file(self.runtime.dir.join("services-env"));
         if self.runtime.socket().exists() {
             fs::remove_file(self.runtime.socket())?;
         }
-        if let Some(prepared) = &self.prepared {
+        if self.prepared.is_some() || self.profile.services.client().is_some() {
             self.host = Some(host_services::HostServices::new(
-                prepared.clone(),
+                self.prepared.clone(),
                 &self.runtime.dir,
             )?);
             self.host.as_mut().unwrap().start().await?;
@@ -463,6 +493,21 @@ impl SshServices {
                 "SSH transport readiness timed out; log: {log_location}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(config) = &self.profile.services.web {
+            self.web = Some(
+                web::Service::start(
+                    config,
+                    &self.runtime,
+                    &self.profile.target.ssh,
+                    self.child
+                        .as_ref()
+                        .and_then(Child::id)
+                        .context("SSH master exited during startup")?,
+                    &self.persistent_sites,
+                )
+                .await?,
+            );
         }
         let mut forwards = self.profile.forwards.clone();
         if let Some(host) = &mut self.host {
@@ -598,14 +643,15 @@ fn environment(
     args: Vec<String>,
 ) -> Result<Environment<SshMachine, SshServices, SshSessions>> {
     let runtime = Runtime::resolve(path, root)?;
-    let environment_file = if profile.services.secrets.is_some() {
-        Some(
-            fs::read_to_string(runtime.dir.join("services-env"))
-                .context("services environment is not ready")?,
-        )
-    } else {
-        None
-    };
+    let environment_file =
+        if profile.services.secrets.is_some() || profile.services.client().is_some() {
+            Some(
+                fs::read_to_string(runtime.dir.join("services-env"))
+                    .context("services environment is not ready")?,
+            )
+        } else {
+            None
+        };
     let mut session_profile = profile.clone();
     if let Some(workdir) = workdir {
         session_profile.session.workdir = Some(workdir);
@@ -621,6 +667,8 @@ fn environment(
             owns_socket: false,
             prepared: None,
             host: None,
+            web: None,
+            persistent_sites: BTreeMap::new(),
             source_revision: None,
             desktop: None,
         },

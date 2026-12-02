@@ -87,6 +87,7 @@ fn validate(settings: &Settings) -> Result<()> {
     for (key, value) in &settings.env {
         ensure!(
             [
+                "ENCLO_WEB_SOCKET",
                 "ENCLO_SECRETS_SOCKET",
                 "ENCLO_PROXY",
                 "HTTP_PROXY",
@@ -131,7 +132,10 @@ fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 fn live(settings: &Settings) -> bool {
-    if let Some(socket) = settings.env.get("ENCLO_SECRETS_SOCKET") {
+    for socket in ["ENCLO_SECRETS_SOCKET", "ENCLO_WEB_SOCKET"]
+        .iter()
+        .filter_map(|k| settings.env.get(*k))
+    {
         if std::os::unix::net::UnixStream::connect(socket).is_ok() {
             return true;
         }
@@ -197,7 +201,7 @@ pub fn remove(name: &str, generation: &Path) -> Result<()> {
 }
 
 mod skills;
-pub fn load(selected: Option<&str>) -> Result<()> {
+pub fn load(selected: Option<&str>) -> Result<Option<PathBuf>> {
     let selected = selected
         .map(str::to_owned)
         .or_else(|| std::env::var("ENCLO_CONNECTION").ok());
@@ -206,12 +210,12 @@ pub fn load(selected: Option<&str>) -> Result<()> {
         && (std::env::var_os("ENCLO_SECRETS_SOCKET").is_some()
             || std::env::var_os("ENCLO_PROXY").is_some())
     {
-        return Ok(());
+        return Ok(None);
     }
     let root = root()?;
     let connections = root.join("connections");
     if !connections.exists() && selected.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     directory(&root, true)?;
     directory(&connections, true)?;
@@ -250,6 +254,7 @@ pub fn load(selected: Option<&str>) -> Result<()> {
         "services for {name} are unavailable; restart services on the host"
     );
     for key in [
+        "ENCLO_WEB_SOCKET",
         "ENCLO_SECRETS_SOCKET",
         "ENCLO_PROXY",
         "HTTP_PROXY",
@@ -268,5 +273,5 @@ pub fn load(selected: Option<&str>) -> Result<()> {
     for (key, value) in settings.env {
         std::env::set_var(key, value);
     }
-    Ok(())
+    Ok(Some(settings.generation))
 }

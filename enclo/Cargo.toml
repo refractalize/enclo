@@ -12,6 +12,10 @@ enclo-logging = { path = "../enclo-logging" }
 enclo-secret-store-codex = { path = "../enclo-secret-store-codex" }
 anyhow = "1"
 async-trait = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

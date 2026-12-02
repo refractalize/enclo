@@ -10,7 +10,7 @@ import unittest
 SCRIPT = Path(__file__).with_name('install.sh')
 BINARIES = ['enclo', 'enclo-secret-store-pass', 'enclo-secret-store-aws-vault',
             'enclo-secret-store-github', 'enclo-secret-store-codex', 'enclo-secrets',
-            'enclo-container-client', 'enclo-aws-credentials']
+            'enclo-container-client', 'enclo-web', 'enclo-aws-credentials']
 
 class InstallerTest(unittest.TestCase):
     def test_platforms_do_not_register_or_control_daemons(self):
@@ -22,7 +22,7 @@ class InstallerTest(unittest.TestCase):
                 artifacts = list(BINARIES)
                 if platform == 'Darwin':
                     artifacts += ['enclo-secret-store-keychain', 'enclo-secret-approve-macos',
-                                  'linux/enclo-container-client', 'linux/enclo-aws-credentials']
+                                  'linux/enclo-container-client', 'linux/enclo-web', 'linux/enclo-aws-credentials']
                 for name in artifacts:
                     path = root / 'target/release' / name
                     path.parent.mkdir(parents=True, exist_ok=True)

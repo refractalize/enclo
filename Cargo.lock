@@ -570,9 +570,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "clap",
  "enclo-logging",
  "enclo-secret-store-codex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "rand_core",
  "serde",

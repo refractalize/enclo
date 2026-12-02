@@ -8,6 +8,8 @@ enclo \- in-container enclo client
 [\fIARGS\fR...]
 .SH DESCRIPTION
 When a connection profile sets
+.B services.client_binary
+or
 .BR services.secrets.client_binary ,
 service startup installs the client at
 .I ~/.local/bin/enclo
@@ -19,6 +21,15 @@ Select an active connection for the target user. This option takes precedence ov
 .BR ENCLO_CONNECTION .
 Without a selector the client automatically selects the only active connection.
 .SH COMMANDS
+.SS web
+.B enclo web publish NAME \-\-port PORT
+registers a persistent website and prints its URL.
+.B enclo web serve NAME \-\-port PORT
+holds the registration until the command exits or the connection closes.
+.B enclo web list
+shows active sites.
+.B enclo web unpublish NAME
+withdraws a persistent registration. Requires web publishing on the connection.
 .SS aws-credentials
 .B enclo aws-credentials PROFILE
 [\fB\-\-socket\fR PATH]

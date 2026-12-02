@@ -101,6 +101,7 @@ Before upgrading an older installation, follow the [migration guide](docs/migrat
 - [Host commands](docs/commands.md): commands and aggregate status.
 - [Migration guide](docs/migrate-ssh-profiles.md): moving from the removed module/daemon routes.
 - [Secrets configuration](docs/secrets-configuration.md): approvals, stores, and proxy policy.
+- [Web publishing](docs/web-publishing.md) for host-local preview URLs and process-owned registrations.
 - [Container commands](docs/container-commands.md): the separate in-container client.
 
 The host `enclo` CLI and in-container `enclo-container-client` are separate programs;

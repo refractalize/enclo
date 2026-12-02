@@ -2,13 +2,17 @@
 
 Inside the container, the `enclo` binary is the `enclo-container-client`. It provides commands for fetching secrets and running commands with secrets or proxy settings injected as environment variables.
 
-When a connection profile sets `services.secrets.client_binary`, starting services installs that binary at `~/.local/bin/enclo` on the SSH target.
+When a connection profile sets `services.client_binary` or `services.secrets.client_binary`, starting services installs that binary at `~/.local/bin/enclo` on the SSH target.
 
 The client selects the only active connection automatically. If several connections are active for the same target user, select one with `enclo --connection NAME COMMAND` or set `ENCLO_CONNECTION`. The command-line option takes precedence.
 
 Commands that accept `--socket` use `ENCLO_SECRETS_SOCKET` by default, falling back to `/run/enclo/secrets/secrets.sock`.
 
 ---
+
+## `enclo web`
+
+With web publishing enabled, use `enclo web publish NAME --port PORT` to leave a preview on the host, or `enclo web serve NAME --port PORT` to own it for the lifetime of the command. Both print the URL. See [web publishing](web-publishing.md) for listing, withdrawal and host configuration.
 
 ## `enclo get`
 
