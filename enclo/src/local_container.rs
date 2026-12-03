@@ -50,6 +50,10 @@ struct Container {
     hostname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timezone: Option<String>,
+    // Podman can update this live. Check the inspected value separately from
+    // the fingerprint of settings that require recreation.
+    #[serde(default, skip_serializing)]
+    pids_limit: Option<i64>,
     #[serde(default, deserialize_with = "crate::volume_mapping::deserialize")]
     volumes: Vec<String>,
     #[serde(default)]
@@ -234,6 +238,9 @@ impl LocalContainer {
             );
         }
         config.systemd.validate()?;
+        if let Some(limit) = config.container.pids_limit {
+            ensure!(limit == -1 || limit > 0, "container.pids_limit must be positive or -1 for unlimited");
+        }
         if let Some(hostname) = &config.container.hostname {
             ensure!(
                 hostname.len() <= 64 && hostname.split('.').all(|label| {
@@ -340,6 +347,14 @@ impl LocalContainer {
         let existing = self.inspect().await?;
         if let Some(value) = &existing {
             ensure!(value["Config"]["Labels"]["io.enclo.config"] == revision, "container configuration changed; existing machines are not automatically recreated (use enclo host recreate to apply changes; this discards the writable layer)");
+            if let Some(limit) = config.container.pids_limit {
+                let actual = value["HostConfig"]["PidsLimit"].as_i64();
+                ensure!(
+                    actual == Some(limit) || (limit == -1 && actual == Some(0)),
+                    "container PID limit differs from configuration; apply it with podman update --pids-limit {limit} {} or recreate the container",
+                    self.podman_name
+                );
+            }
             // A runtime directory can be deleted between starts. The bind mount
             // must still refer to our bootstrap directory, not another namespace.
             let expected = bootstrap.canonicalize()?;
@@ -428,6 +443,9 @@ impl LocalContainer {
                 None => hostname::default_for(&self.name)?,
             };
             cmd.arg("--hostname").arg(hostname);
+            if let Some(limit) = config.container.pids_limit {
+                cmd.arg(format!("--pids-limit={limit}"));
+            }
             cmd.arg("--tz").arg(config.container.timezone.as_deref().unwrap_or("local"));
             if config.systemd.enabled {
                 cmd.arg("--systemd=always");

@@ -79,6 +79,7 @@ elif a[0] == 'run':
     count = int(counter.read_text())+1 if counter.exists() else 1
     counter.write_text(str(count))
     v = {'Id':format(0xabc122+count,'x'), 'State':{'Running':True}, 'Config':{'Labels':labels}, 'Mounts':[{'Source':mount,'Destination':'/run/enclo-ssh'}], 'NetworkSettings':{'Ports':{'22/tcp':[{'HostIp':'127.0.0.1','HostPort':published_port}]}}}
+    v['HostConfig'] = {'PidsLimit': next((int(x.split('=')[1]) for x in a if x.startswith('--pids-limit=')), 2048)}
     if 'io.enclo.home' in labels:
         home=json.loads(labels['io.enclo.home'])
         assert home['volume']+':'+home['path']+':nocopy' in a
@@ -1164,6 +1165,28 @@ fn managed_timezone_defaults_to_local_and_accepts_explicit_zones() {
             .find(|args| args[0] == "run").unwrap();
         assert!(run.windows(2).any(|args| args == ["--tz", expected]));
     }
+}
+
+#[test]
+fn pids_limit_accepts_live_update_and_is_passed_on_recreation() {
+    let f = Fixture::new();
+    f.ok(&["host", "start", "dev"]);
+    let profile = f.dir.join("config/hosts/dev.toml");
+    let config = fs::read_to_string(&profile).unwrap();
+    fs::write(&profile, config.replace("[container]", "[container]\npids_limit=8192")).unwrap();
+    let mismatch = f.run(&["host", "start", "dev"]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("podman update --pids-limit 8192"));
+
+    let path = f.dir.join("machine.json");
+    let mut machine: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    machine["HostConfig"]["PidsLimit"] = 8192.into();
+    fs::write(&path, serde_json::to_vec(&machine).unwrap()).unwrap();
+    f.ok(&["host", "start", "dev"]);
+    f.ok(&["host", "recreate", "dev", "--force"]);
+    let recreated: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_ne!(machine["Id"], recreated["Id"]);
+    assert_eq!(recreated["HostConfig"]["PidsLimit"], 8192);
 }
 
 #[test]

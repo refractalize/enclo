@@ -65,7 +65,7 @@ configuration to expand paths.
 
 | Legacy setting | SSH backend destination |
 | --- | --- |
-| Container image, volumes, env, devices, keep_groups | Same keys in `[container]` |
+| Container image, volumes, env, devices, keep_groups, pids_limit | Same keys in `[container]` |
 | Workspace user | Existing image account in `[ssh] user`; UID must match host |
 | `[modules.systemd]` | `[systemd] enabled=true`, with explicit `mask` list |
 | `[container.home]` and central init | `[home]` and `[home.init]` |

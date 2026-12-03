@@ -112,6 +112,7 @@ image = "localhost/enclo-ssh-test:latest"
 # env = ["LANG=C.UTF-8"]
 # devices = ["/dev/dri"]
 # keep_groups = true
+# pids_limit = 8192  # Processes and threads combined. Omit for Podman's default, or use -1 for unlimited.
 
 [ssh]
 user = "developer"
