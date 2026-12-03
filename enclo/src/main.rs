@@ -1,5 +1,5 @@
 mod auth;
-mod web_list;
+mod registry_list;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -46,8 +46,15 @@ enum Command {
     /// Inspect published development websites
     Web {
         #[command(subcommand)]
-        action: WebAction,
+        action: RegistryAction,
         /// Runtime parent directory (overrides ENCLO_RUNTIME_DIR)
+        #[arg(long, global = true)]
+        runtime_dir: Option<PathBuf>,
+    },
+    /// Inspect host-loopback TCP tunnels
+    Tunnel {
+        #[command(subcommand)]
+        action: RegistryAction,
         #[arg(long, global = true)]
         runtime_dir: Option<PathBuf>,
     },
@@ -195,8 +202,8 @@ enum ConnectionAction {
 }
 
 #[derive(Subcommand)]
-enum WebAction {
-    /// List publications across running connections, optionally filtered by connection name
+enum RegistryAction {
+    /// List registrations across running connections, optionally filtered by connection name
     List { connection: Option<String> },
 }
 
@@ -495,9 +502,29 @@ async fn main() -> Result<()> {
             }
         }
         Command::Web {
-            action: WebAction::List { connection },
+            action: RegistryAction::List { connection },
             runtime_dir,
-        } => web_list::list(connection.as_deref(), runtime_dir.as_deref()).await,
+        } => {
+            registry_list::list(
+                connection.as_deref(),
+                runtime_dir.as_deref(),
+                "web-control",
+                "NAME\tPORT\tLIFETIME\tURL",
+            )
+            .await
+        }
+        Command::Tunnel {
+            action: RegistryAction::List { connection },
+            runtime_dir,
+        } => {
+            registry_list::list(
+                connection.as_deref(),
+                runtime_dir.as_deref(),
+                "tunnel-control",
+                "HOST ENDPOINTS\tTARGET\tLIFETIME",
+            )
+            .await
+        }
         Command::Sessions {
             profile,
             runtime_dir,

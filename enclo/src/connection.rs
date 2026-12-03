@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod host_services;
 pub mod service_restart;
 pub mod supervisor;
+mod tunnel;
 mod web;
 use sha2::{Digest, Sha256};
 use std::{
@@ -111,6 +112,17 @@ impl ConnectionProfile {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.services.tunnels_enabled() {
+            let client = self
+                .services
+                .client()
+                .context("tunnels require a configured target client")?;
+            ensure!(
+                client.with_file_name("enclo-tunnel").is_file(),
+                "missing enclo-tunnel beside {}",
+                client.display()
+            );
+        }
         if let Some(web) = &self.services.web {
             web.validate()?;
             ensure!(
@@ -368,6 +380,8 @@ pub struct SshServices {
     prepared: Option<host_services::Prepared>,
     host: Option<host_services::HostServices>,
     web: Option<web::Service>,
+    tunnel: Option<tunnel::Service>,
+    persistent_tunnels: BTreeMap<u16, u16>,
     persistent_sites: BTreeMap<String, u16>,
     source_revision: Option<String>,
     desktop: Option<crate::desktop::Desktop>,
@@ -394,6 +408,9 @@ impl Services for SshServices {
         }
         if self.owns_socket {
             let _ = fs::remove_file(self.runtime.dir.join("ready"));
+        }
+        if let Some(tunnel) = self.tunnel.take() {
+            self.persistent_tunnels = tunnel.stop().await;
         }
         let mut routes_withdrawn = false;
         if let Some(web) = self.web.take() {
@@ -527,6 +544,16 @@ impl SshServices {
                     .success(),
                 "failed to establish forward: {}",
                 forward.spec
+            );
+        }
+        if self.profile.services.tunnels_enabled() {
+            self.tunnel = Some(
+                tunnel::Service::start(
+                    &self.runtime,
+                    &self.profile.target.ssh,
+                    &self.persistent_tunnels,
+                )
+                .await?,
             );
         }
         if let Some(host) = &mut self.host {
@@ -668,6 +695,8 @@ fn environment(
             prepared: None,
             host: None,
             web: None,
+            tunnel: None,
+            persistent_tunnels: BTreeMap::new(),
             persistent_sites: BTreeMap::new(),
             source_revision: None,
             desktop: None,

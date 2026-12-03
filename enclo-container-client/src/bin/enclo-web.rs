@@ -1,12 +1,8 @@
 //! Publish HTTP services through the selected connection's host supervisor.
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    num::NonZeroU16,
-    os::unix::net::UnixStream,
-};
+use std::num::NonZeroU16;
 
 #[derive(Parser)]
 #[command(about = "Publish target-loopback HTTP services on the host")]
@@ -36,29 +32,10 @@ enum Action {
 }
 fn main() -> Result<()> {
     let action = Cli::parse().command;
-    let path = std::env::var_os("ENCLO_WEB_SOCKET")
-        .context("web publishing is unavailable on the selected connection")?;
-    let mut socket = UnixStream::connect(path).context("connect to web publishing service")?;
-    serde_json::to_writer(&socket, &action)?;
-    socket.write_all(b"\n")?;
-    let mut reader = BufReader::new(socket);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let reply: serde_json::Value =
-        serde_json::from_str(&line).context("host did not acknowledge publication request")?;
-    if let Some(error) = reply["error"].as_str() {
-        bail!("{error}");
-    }
-    let output = reply["output"]
-        .as_str()
-        .context("missing web service reply")?;
-    if !output.is_empty() {
-        println!("{output}");
-        std::io::stdout().flush()?;
-    }
-    if matches!(action, Action::Serve { .. }) {
-        reader.read(&mut [0])?;
-        bail!("web publication lease ended; connection closed");
-    }
-    Ok(())
+    enclo_container_client::registration(
+        &action,
+        matches!(action, Action::Serve { .. }),
+        "ENCLO_WEB_SOCKET",
+        "web publication",
+    )
 }

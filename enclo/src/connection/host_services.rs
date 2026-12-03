@@ -12,10 +12,15 @@ pub struct ServiceConfig {
     pub client_binary: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<web::Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<tunnel::Config>,
     #[serde(default)]
     pub agent_skills: AgentSkillsConfig,
 }
 impl ServiceConfig {
+    pub fn tunnels_enabled(&self) -> bool {
+        self.tunnel.as_ref().is_some_and(|t| t.enabled)
+    }
     pub fn client(&self) -> Option<&PathBuf> {
         self.client_binary
             .as_ref()
@@ -354,14 +359,28 @@ impl HostServices {
         self.remote = Some(dir.clone());
         let mut forwards = Vec::new();
         let mut settings = BTreeMap::new();
-        if profile.services.web.is_some() {
-            let path = format!("{dir}/web.sock");
-            let local = self.dir.parent().unwrap().join("web-control");
+        for (service, key, enabled) in [
+            ("web", "ENCLO_WEB_SOCKET", profile.services.web.is_some()),
+            (
+                "tunnel",
+                "ENCLO_TUNNEL_SOCKET",
+                profile.services.tunnels_enabled(),
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let path = format!("{dir}/{service}.sock");
+            let local = self
+                .dir
+                .parent()
+                .unwrap()
+                .join(format!("{service}-control"));
             forwards.push(Forward {
                 direction: Direction::Remote,
                 spec: format!("{path}:{}", local.display()),
             });
-            settings.insert("ENCLO_WEB_SOCKET".into(), path);
+            settings.insert(key.into(), path);
         }
         if let Some(prepared) = &self.prepared {
             if prepared.socket_enabled {
@@ -417,8 +436,20 @@ impl HostServices {
             if profile.services.secrets.is_some() {
                 remote(profile, &format!("cd '{dir}/commands' && for cmd in get run proxy auth aws-credentials; do ln ../bin/enclo enclo-$cmd || exit 1; done"), &[]).await?;
             }
-            if let Some(web) = &profile.services.web {
-                remote(profile, &format!("umask 077; cat > '{dir}/commands/enclo-web' && chmod 700 '{dir}/commands/enclo-web' && '{dir}/commands/enclo-web' --help >/dev/null"), &fs::read(&web.binary)?).await?;
+            let tunnel_binary = binary.with_file_name("enclo-tunnel");
+            for (name, helper) in [
+                (
+                    "enclo-web",
+                    profile.services.web.as_ref().map(|web| &web.binary),
+                ),
+                (
+                    "enclo-tunnel",
+                    profile.services.tunnels_enabled().then_some(&tunnel_binary),
+                ),
+            ] {
+                if let Some(path) = helper {
+                    remote(profile, &format!("umask 077; cat > '{dir}/commands/{name}' && chmod 700 '{dir}/commands/{name}' && '{dir}/commands/{name}' --help >/dev/null"), &fs::read(path).with_context(|| format!("read target helper {}",path.display()))?).await?;
+                }
             }
             remote(
                 profile,

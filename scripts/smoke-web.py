@@ -14,7 +14,7 @@ import time
 # A small HTTP and WebSocket endpoint for checking streams across Caddy updates.
 APP = """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import base64, hashlib
+import base64, hashlib, socket, threading
 class App(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get('Upgrade', '').lower() == 'websocket':
@@ -29,6 +29,10 @@ class App(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'<title>Enclo web fixture</title>')
+class IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+ipv6 = IPv6Server(('::1', 5174), App)
+threading.Thread(target=ipv6.serve_forever, daemon=True).start()
 ThreadingHTTPServer(('127.0.0.1', 5173), App).serve_forever()
 """
 
@@ -71,6 +75,8 @@ binary="{binaries}/enclo-web"
 admin="127.0.0.1:{admin}"
 server="preview"
 public_port={public}
+[services.tunnel]
+enabled=true
 [services.agent_skills]
 enabled=true
 ''')
@@ -101,7 +107,7 @@ enabled=true
             profile.write_text(original)
             cli('connections','start','fixture')
             help_text=shell('enclo','--help').stdout
-            assert 'Available commands: web' in help_text
+            assert 'Available commands: tunnel, web' in help_text
             assert shell('enclo','get','--help',check=False).returncode
             shell('sh','-c','test -f "$HOME/.agents/skills/enclo-web/SKILL.md"')
             shell('sh','-c','nohup python3 -c "$1" </dev/null >/tmp/enclo-web-fixture.log 2>&1 &','fixture',APP)
@@ -109,6 +115,22 @@ enabled=true
             assert web('publish','frontend','--port','5173').stdout.strip()==url
             assert web('publish','frontend','--port','5174',check=False).returncode
             assert 'Enclo web fixture' in page(url)
+            def tunnel(*args, check=True):
+                return shell('enclo', 'tunnel', *args, check=check)
+            host_port = str(free_port())
+            start = ('start', '5174', '--host-port', host_port)
+            assert tunnel(*start).stdout.strip() == f'localhost:{host_port}'
+            assert tunnel(*start).stdout.strip() == f'localhost:{host_port}'
+            assert f'127.0.0.1:{host_port},[::1]:{host_port}' in cli('tunnel','list','fixture').stdout
+            for addr in ('127.0.0.1', '[::1]'):
+                assert 'Enclo web fixture' in page(f'http://{addr}:{host_port}')
+            with socket.socket(socket.AF_INET6) as occupied:
+                occupied.bind(('::1', 0))
+                occupied.listen()
+                collision = str(occupied.getsockname()[1])
+                assert f'[::1]:{collision}' in tunnel('start','5174','--host-port',collision,check=False).stderr
+                with socket.socket() as available:
+                    available.bind(('127.0.0.1', int(collision)))
             nested_url = url.replace('frontend.', 'x.y.')
             assert web('publish','x.y','--port','5173').stdout.strip() == nested_url
             assert 'Enclo web fixture' in page(nested_url)
@@ -140,6 +162,13 @@ enabled=true
             assert page(url.replace('frontend.', 'live.')).endswith('404')
             shell('sh','-c','enclo web serve live --port 5173 </dev/null >"$HOME/web-url" 2>&1 &')
             assert 'leased' in web('list').stdout
+            lease_port = str(free_port())
+            shell('sh', '-c', 'enclo tunnel serve 5173 --host-port "$1" </dev/null >"$HOME/tunnel-url" 2>&1 &', 'lease', lease_port)
+            for _ in range(30):
+                if 'leased' in tunnel('list').stdout:
+                    break
+            assert 'leased' in tunnel('list').stdout
+            assert tunnel('stop', '--host-port', lease_port, check=False).returncode
             # Force an unexpected transport loss while keeping the supervisor alive.
             control = root/'r/connections/fixture/ssh-control'
             subprocess.run(['ssh','-F','none','-S',control,'-O','exit','fixture'],check=True,capture_output=True)
@@ -147,6 +176,10 @@ enabled=true
                 if not (control.parent/'ready').exists(): break
                 time.sleep(.05)
             cli('connections','reload','fixture')
+            assert 'Enclo web fixture' in page(f'http://[::1]:{host_port}')
+            assert 'leased' not in tunnel('list').stdout
+            with socket.socket() as released:
+                released.bind(('127.0.0.1', int(lease_port)))
             listing=web('list').stdout
             assert url in listing and 'leased' not in listing
             assert 'Enclo web fixture' in page(url)
@@ -163,6 +196,10 @@ enabled=true
             # Publish from two independent supervisors sharing one Caddy server.
             (root/'connections/other.toml').write_text(original)
             cli('connections','start','other')
+            conflict = cli('session','other','--','enclo','tunnel','start','5173','--host-port',host_port,check=False)
+            assert conflict.returncode and host_port in conflict.stderr
+            tunnel('stop','--host-port',host_port)
+            assert host_port not in tunnel('list').stdout
             published = shell('sh','-c', """
                 enclo --connection fixture web publish first --port 5173 &
                 first=$!

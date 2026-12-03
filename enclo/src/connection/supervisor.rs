@@ -195,6 +195,13 @@ async fn reload(
     let old_prepared = services.prepared.clone();
     let old = services.profile.clone();
     services.stop().await?;
+    let previous_tunnels = services.persistent_tunnels.clone();
+    if old.target.ssh != desired.target.ssh
+        || old.target.config != desired.target.config
+        || !desired.services.tunnels_enabled()
+    {
+        services.persistent_tunnels.clear();
+    }
     let previous_sites = services.persistent_sites.clone();
     if old.target.ssh != desired.target.ssh
         || old.target.config != desired.target.config
@@ -207,6 +214,7 @@ async fn reload(
     services.prepared = prepared;
     if let Err(error) = services.ensure_ready().await {
         services.persistent_sites = previous_sites;
+        services.persistent_tunnels = previous_tunnels;
         services.profile = old;
         services.source_revision = old_revision;
         services.prepared = old_prepared;
@@ -262,6 +270,8 @@ async fn run_inner(
         prepared,
         host: None,
         web: None,
+        tunnel: None,
+        persistent_tunnels: BTreeMap::new(),
         persistent_sites: BTreeMap::new(),
         source_revision,
         desktop: None,

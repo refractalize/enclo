@@ -87,6 +87,7 @@ fn validate(settings: &Settings) -> Result<()> {
     for (key, value) in &settings.env {
         ensure!(
             [
+                "ENCLO_TUNNEL_SOCKET",
                 "ENCLO_WEB_SOCKET",
                 "ENCLO_SECRETS_SOCKET",
                 "ENCLO_PROXY",
@@ -132,9 +133,13 @@ fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 fn live(settings: &Settings) -> bool {
-    for socket in ["ENCLO_SECRETS_SOCKET", "ENCLO_WEB_SOCKET"]
-        .iter()
-        .filter_map(|k| settings.env.get(*k))
+    for socket in [
+        "ENCLO_SECRETS_SOCKET",
+        "ENCLO_WEB_SOCKET",
+        "ENCLO_TUNNEL_SOCKET",
+    ]
+    .iter()
+    .filter_map(|k| settings.env.get(*k))
     {
         if std::os::unix::net::UnixStream::connect(socket).is_ok() {
             return true;
@@ -254,6 +259,7 @@ pub fn load(selected: Option<&str>) -> Result<Option<PathBuf>> {
         "services for {name} are unavailable; restart services on the host"
     );
     for key in [
+        "ENCLO_TUNNEL_SOCKET",
         "ENCLO_WEB_SOCKET",
         "ENCLO_SECRETS_SOCKET",
         "ENCLO_PROXY",

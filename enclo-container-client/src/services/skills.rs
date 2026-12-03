@@ -16,6 +16,11 @@ pub(super) fn reconcile(
     for (name, body, manifest) in [
         ("enclo", SKILL, "installed-skills.json"),
         (
+            "enclo-tunnel",
+            include_str!("../../skills/enclo-tunnel/SKILL.md"),
+            "installed-tunnel-skills.json",
+        ),
+        (
             "enclo-web",
             include_str!("../../skills/enclo-web/SKILL.md"),
             "installed-web-skills.json",
@@ -35,10 +40,13 @@ fn reconcile_skill(
     manifest: &str,
 ) -> Result<()> {
     let enabled = |settings: &Settings| {
-        if skill == "enclo-web" {
+        if skill == "enclo-tunnel" {
+            settings.env.contains_key("ENCLO_TUNNEL_SOCKET")
+        } else if skill == "enclo-web" {
             settings.env.contains_key("ENCLO_WEB_SOCKET")
         } else {
-            !settings.env.contains_key("ENCLO_WEB_SOCKET")
+            (!settings.env.contains_key("ENCLO_WEB_SOCKET")
+                && !settings.env.contains_key("ENCLO_TUNNEL_SOCKET"))
                 || settings.env.contains_key("ENCLO_SECRETS_SOCKET")
         }
     };

@@ -23,7 +23,7 @@ fn default_socket() -> PathBuf {
 #[command(
     name = "enclo",
     about = "enclo container client",
-    after_help = "Installed components provide additional commands, including web. Run enclo web --help for publishing options."
+    after_help = "Installed components provide additional commands, including web and tunnel. Run enclo COMMAND --help for options."
 )]
 struct Cli {
     /// Select active services installed for this user (defaults to the only active connection)

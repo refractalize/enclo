@@ -101,6 +101,7 @@ Before upgrading an older installation, follow the [migration guide](docs/migrat
 - [Host commands](docs/commands.md): commands and aggregate status.
 - [Migration guide](docs/migrate-ssh-profiles.md): moving from the removed module/daemon routes.
 - [Secrets configuration](docs/secrets-configuration.md): approvals, stores, and proxy policy.
+- For raw TCP on host localhost, set `[services.tunnel]` with `enabled = true` in a connection profile with a target client. From the target run `enclo tunnel start 8900 --host-port 9000`. Use `enclo tunnel list` to see the bound addresses and `enclo tunnel stop --host-port 9000` to release them.
 - [Web publishing](docs/web-publishing.md) for host-local preview URLs and process-owned registrations.
 - [Container commands](docs/container-commands.md): the separate in-container client.
 

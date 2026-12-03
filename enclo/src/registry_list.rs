@@ -1,4 +1,4 @@
-//! Read the existing web-control protocol, including from already-running supervisors.
+//! List registrations through the selected service control socket.
 use anyhow::{bail, Context, Result};
 use enclo::connection_runtime;
 use std::{io::ErrorKind, path::Path, time::Duration};
@@ -24,25 +24,30 @@ async fn query(path: &Path) -> Result<String> {
     }
     Ok(reply["output"]
         .as_str()
-        .context("missing web list output")?
+        .context("missing registry output")?
         .to_owned())
 }
 
-pub(super) async fn list(selected: Option<&str>, root: Option<&Path>) -> Result<()> {
+pub(super) async fn list(
+    selected: Option<&str>,
+    root: Option<&Path>,
+    socket: &str,
+    columns: &str,
+) -> Result<()> {
     if let Some(name) = selected {
         enclo::profiles::validate_name(name)?;
     }
     let directory = connection_runtime::connections_dir(root);
     let mut errors = Vec::new();
-    println!("CONNECTION\tNAME\tPORT\tLIFETIME\tURL");
+    println!("CONNECTION\t{columns}");
     for name in connection_runtime::discover(root)? {
         if selected.is_some_and(|filter| filter != name) {
             continue;
         }
-        let path = directory.join(&name).join("web-control");
+        let path = directory.join(&name).join(socket);
         let result = tokio::time::timeout(Duration::from_secs(5), query(&path))
             .await
-            .context("web registry timed out")
+            .context("registry timed out")
             .and_then(|reply| reply);
         match result {
             Ok(output) => {

@@ -30,6 +30,19 @@ holds the registration until the command exits or the connection closes.
 shows active sites.
 .B enclo web unpublish NAME
 withdraws a persistent registration. Requires web publishing on the connection.
+.SS tunnel
+.B enclo tunnel start PORT [\-\-host-port HOST_PORT]
+opens a host loopback TCP listener and forwards traffic to localhost:PORT on this target.
+The host port defaults to PORT. Both IPv4 and IPv6 loopback are bound when available.
+The command prints the host endpoint. A listener conflict fails the entire request.
+.B enclo tunnel serve PORT [\-\-host-port HOST_PORT]
+holds the tunnel until the command exits or the connection closes.
+.B enclo tunnel list
+shows active listeners for the selected connection.
+.B enclo tunnel stop \-\-host-port HOST_PORT
+withdraws a persistent tunnel. Persistent tunnels survive reconnects to the same target
+while the supervisor runs. Enable services.tunnel.enabled in the host connection profile.
+The supervisor loads enclo-tunnel beside the selected target client.
 .SS aws-credentials
 .B enclo aws-credentials PROFILE
 [\fB\-\-socket\fR PATH]
