@@ -12,6 +12,7 @@ The host CLI uses the SSH backend exclusively. Run `enclo --help` or a subcomman
 | `host export` | Export SSH configuration |
 | `connections start/run/status/list/stop/restart/reload` | Manage connection supervisors |
 | `session NAME -- COMMAND` | Open a shell or execute a command over SSH |
+| `web list [CONNECTION]` | List live publications in the selected runtime directory |
 | `sessions list/stop` | Discover or terminate registered sessions |
 | `auth login codex` | Manage dedicated host credentials |
 | `status` | Read-only overview of running hosts, services, and sessions |

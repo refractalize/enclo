@@ -235,7 +235,14 @@ impl Registry {
         let _ = fs::remove_file(site.socket);
     }
     async fn add(&mut self, name: &str, port: u16, lease: Option<u64>) -> Result<()> {
-        ensure!(label(name), "site name must be one lowercase DNS label");
+        ensure!(
+            name.split('.').all(label),
+            "site name must contain lowercase DNS labels separated by dots"
+        );
+        ensure!(
+            self.hostname(name).len() <= 253,
+            "published hostname must be at most 253 characters"
+        );
         if let Some(old) = self.sites.get(name) {
             ensure!(
                 lease.is_none() && old.lease.is_none() && old.port == port,

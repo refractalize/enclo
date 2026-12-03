@@ -1,4 +1,5 @@
 mod auth;
+mod web_list;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -41,6 +42,14 @@ enum Command {
         startup_fd: Option<i32>,
         #[command(subcommand)]
         action: ConnectionAction,
+    },
+    /// Inspect published development websites
+    Web {
+        #[command(subcommand)]
+        action: WebAction,
+        /// Runtime parent directory (overrides ENCLO_RUNTIME_DIR)
+        #[arg(long, global = true)]
+        runtime_dir: Option<PathBuf>,
     },
     /// List or explicitly terminate SSH sessions, even when services are stopped
     Sessions {
@@ -183,6 +192,12 @@ enum ConnectionAction {
     Stop(ConnectionName),
     /// Validate and apply the profile, reconnecting the services transport
     Reload(ConnectionName),
+}
+
+#[derive(Subcommand)]
+enum WebAction {
+    /// List publications across running connections, optionally filtered by connection name
+    List { connection: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -479,6 +494,10 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         }
+        Command::Web {
+            action: WebAction::List { connection },
+            runtime_dir,
+        } => web_list::list(connection.as_deref(), runtime_dir.as_deref()).await,
         Command::Sessions {
             profile,
             runtime_dir,

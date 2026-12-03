@@ -109,6 +109,15 @@ enabled=true
             assert web('publish','frontend','--port','5173').stdout.strip()==url
             assert web('publish','frontend','--port','5174',check=False).returncode
             assert 'Enclo web fixture' in page(url)
+            nested_url = url.replace('frontend.', 'x.y.')
+            assert web('publish','x.y','--port','5173').stdout.strip() == nested_url
+            assert 'Enclo web fixture' in page(nested_url)
+            assert nested_url in cli('web','list','fixture').stdout
+            assert page(nested_url.replace('x.y.', 'z.y.')).endswith('404')
+            web('unpublish','x.y')
+            assert page(nested_url).endswith('404')
+            for invalid in ['x..y', 'x.' + 'a'*64, '*.y', '.'.join(['a'*60]*4)]:
+                assert web('publish',invalid,'--port','5173',check=False).returncode
             if args.browser:
                 dom=subprocess.check_output([args.browser,'--headless','--disable-gpu','--no-first-run',
                     f'--user-data-dir={root}/browser','--dump-dom',url],timeout=30,text=True,stderr=subprocess.DEVNULL)

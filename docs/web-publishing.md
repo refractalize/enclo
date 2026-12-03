@@ -20,6 +20,8 @@ Publishing the same persistent name and port twice returns the same URL. To move
 
 The supervisor reconciles its routes after Caddy reloads. If Caddy is offline during shutdown, Enclo closes the data sockets and records the pending cleanup in the connection runtime directory. The next startup withdraws the stale routes before accepting new publications. Keep that runtime directory for recovery after a supervisor crash.
 
+From the host, run `enclo web list` for all connections or `enclo web list default` for one connection. Each row shows the connection, site name, target port, lifetime and URL. Listing reads running registries in the selected runtime directory without starting a connection. Use `--runtime-dir PATH` to select another runtime.
+
 ## Host configuration
 
 Supply an existing Caddy instance with a dedicated loopback HTTP server and a fallback route. This minimal native Caddy configuration uses port 8080. Incorporate the server into your existing configuration if Caddy already serves other sites.
@@ -68,7 +70,7 @@ Use port 80 in the Caddy listener and `public_port` to obtain URLs without an ex
 
 Caddy running as the same user as Enclo can use the default private runtime directory. For a separate Caddy account, set `socket_directory` to an existing absolute directory owned by the Enclo user with a group shared with Caddy. On Linux, mode `2750` on that directory gives new upstream sockets the shared group. The supervisor sets socket mode `0660`. Caddy needs traversal on parent directories and access through any service sandbox. Only the data sockets belong in this directory. The private control socket stays in Enclo's runtime directory.
 
-The host chooses the namespace from `services.web.namespace`, the assigned hostname of the running managed container, or the external connection profile name, in that order. External names are lowercased and underscores become hyphens. Site names are lowercase DNS labels. The target can publish only a port on its own loopback. The target user controls the registration socket, so processes running as that user share this capability.
+The host chooses the namespace from `services.web.namespace`, the assigned hostname of the running managed container, or the external connection profile name, in that order. External names are lowercased and underscores become hyphens. Site names can contain multiple lowercase DNS labels separated by dots. For example, `enclo web publish x.y --port 5173` in the `container-name` namespace publishes `x.y.container-name.localhost`. Each registration matches that exact hostname. Each label can be up to 63 characters and the full hostname up to 253. The target can publish only a port on its own loopback. The target user controls the registration socket, so processes running as that user share this capability.
 
 On the target, `enclo --connection NAME web list` selects a connection explicitly. The launcher finds `enclo-web` in the selected connection's private generation and passes the remaining arguments through. Enabling agent skills installs the bundled `enclo-web` skill for the configured agents. Web publishing can run with secrets disabled. Existing `services.secrets.client_binary` profiles remain supported.
 
