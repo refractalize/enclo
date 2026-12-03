@@ -174,6 +174,11 @@ for this initial local backend, as in
 the existing systemd module. Outbound internet access remains available.
 Container names and ownership labels include a hash of the canonical config
 root, keeping test configurations separate from the installed environment.
+New managed containers use the Podman host's timezone by default (`--tz local`).
+To override it, set `timezone = "UTC"` or another installed IANA name such as
+`"America/New_York"` in `[container]`. A separate `/etc/localtime` mount is
+unnecessary. Existing containers take the timezone setting on recreation.
+
 Set `[container] hostname = "forbes"` to choose the hostname visible inside the
 container. Enclo passes it to Podman at creation; no privileged mode is needed.
 Omitting it uses `enclo-<machine>-<host-config>`, for example `enclo-oak-dev`

@@ -48,6 +48,8 @@ struct Container {
     image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
     #[serde(default, deserialize_with = "crate::volume_mapping::deserialize")]
     volumes: Vec<String>,
     #[serde(default)]
@@ -218,6 +220,19 @@ impl LocalContainer {
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
             "invalid SSH user"
         );
+        // Keep the existing profile fingerprint for the implicit local default.
+        if config.container.timezone.as_deref() == Some("local") {
+            config.container.timezone = None;
+        }
+        if let Some(zone) = &config.container.timezone {
+            ensure!(
+                zone.split('/').all(|part| !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b)))
+                    && fs::read(Path::new("/usr/share/zoneinfo").join(zone))
+                        .is_ok_and(|data| data.starts_with(b"TZif")),
+                "container.timezone must be local or an installed IANA timezone such as UTC or Europe/Paris"
+            );
+        }
         config.systemd.validate()?;
         if let Some(hostname) = &config.container.hostname {
             ensure!(
@@ -413,6 +428,7 @@ impl LocalContainer {
                 None => hostname::default_for(&self.name)?,
             };
             cmd.arg("--hostname").arg(hostname);
+            cmd.arg("--tz").arg(config.container.timezone.as_deref().unwrap_or("local"));
             if config.systemd.enabled {
                 cmd.arg("--systemd=always");
             } else {

@@ -1149,6 +1149,24 @@ fn hostname_is_passed_to_podman_and_changes_require_recreation() {
 }
 
 #[test]
+fn managed_timezone_defaults_to_local_and_accepts_explicit_zones() {
+    for (setting, expected) in [(None, "local"), (Some("UTC"), "UTC"),
+        (Some("Europe/Paris"), "Europe/Paris")] {
+        let f = Fixture::new();
+        let path = f.dir.join("config/hosts/dev.toml");
+        if let Some(zone) = setting {
+            let config = fs::read_to_string(&path).unwrap();
+            fs::write(&path, config.replace("[container]", &format!("[container]\ntimezone='{zone}'"))).unwrap();
+        }
+        f.ok(&["host", "start", "dev"]);
+        let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
+        let run = calls.lines().map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+            .find(|args| args[0] == "run").unwrap();
+        assert!(run.windows(2).any(|args| args == ["--tz", expected]));
+    }
+}
+
+#[test]
 fn invalid_hostnames_are_rejected_before_podman() {
     for name in [
         "",
