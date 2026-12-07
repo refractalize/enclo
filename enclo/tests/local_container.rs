@@ -32,7 +32,13 @@ import sys, os, json, subprocess
 from pathlib import Path
 root = Path(os.environ['FIXTURE'])
 a = sys.argv[1:]
-assert a.pop(0) == '--remote=false', a
+# Linux pins the local engine; the macOS client always uses its Podman machine.
+if sys.platform.startswith('linux'): assert a.pop(0) == '--remote=false', a
+else: assert '--remote=false' not in a, a
+if a[:1] == ['info']:
+    print(json.dumps({'host': {'security': {'rootless': True}, 'idMappings': {'uidmap': [
+        {'container_id': 0, 'host_id': os.getuid(), 'size': 1}]}}}))
+    sys.exit(0)
 with (root/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
 def volume_file(name):
     if name.startswith('enclo-home-') and name.endswith('-dev'): return root/'volume.json'
@@ -747,6 +753,7 @@ fn managed_home_rejects_mount_conflicts_and_foreign_volumes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn machine_features_wire_devices_setup_and_local_desktop_without_host_services() {
     for systemd in [false, true] {
         let f = Fixture::new();
@@ -893,6 +900,21 @@ fn nested_podman_rejects_root_account_and_stops_machine() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("must be non-root"));
     assert!(!f.dir.join("nested-ready").exists());
     assert_eq!(f.ok(&["host", "status", "dev"])["running"], false);
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn gpu_and_desktop_are_rejected_off_linux_before_podman() {
+    for extra in ["[gpu]\nnvidia=['all']", "[desktop]\nwayland=true", "[desktop.dbus]\nenabled=true"] {
+        let f = Fixture::new();
+        let path = f.dir.join("config/hosts/dev.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{original}\n{extra}\n")).unwrap();
+        let result = f.run(&["host", "start", "dev"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("requires a Linux host"));
+        assert!(!f.dir.join("calls").exists());
+    }
 }
 
 #[test]
@@ -1151,7 +1173,14 @@ fn hostname_is_passed_to_podman_and_changes_require_recreation() {
 
 #[test]
 fn managed_timezone_defaults_to_local_and_accepts_explicit_zones() {
-    for (setting, expected) in [(None, "local"), (Some("UTC"), "UTC"),
+    // Off Linux, Podman would resolve "local" in its VM, so enclo resolves it first.
+    let local = if cfg!(target_os = "linux") {
+        "local".to_owned()
+    } else {
+        let link = fs::read_link("/etc/localtime").unwrap();
+        link.to_str().unwrap().rsplit_once("zoneinfo/").unwrap().1.to_owned()
+    };
+    for (setting, expected) in [(None, local.as_str()), (Some("UTC"), "UTC"),
         (Some("Europe/Paris"), "Europe/Paris")] {
         let f = Fixture::new();
         let path = f.dir.join("config/hosts/dev.toml");

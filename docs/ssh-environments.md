@@ -121,7 +121,8 @@ user = "developer"
 Without a `[systemd]` section, the container uses Podman's `--init` with foreground
 `sshd -D -e`. The bootstrap generates host keys, creates `/run/sshd`, then replaces
 itself with sshd. The image needs `/bin/sh`, `ssh-keygen`, `/usr/sbin/sshd`, `mkdir`,
-`touch`, `test`, and an existing unlocked account with the host user's UID. No
+`touch`, `test`, and an existing unlocked account with the Podman user's UID (your
+own UID on Linux; see [macOS](#macos) for Podman machines). No
 systemd commands run in this mode. Podman's init handles signals and orphaned
 processes; it does not restart sshd if it exits.
 
@@ -788,7 +789,10 @@ $XDG_RUNTIME_DIR/enclo/connections/dev/
 
 All runtime directories are user-owned and mode 0700. Runtime selection precedence
 is `--runtime-dir`, then nonempty `ENCLO_RUNTIME_DIR`, then `$XDG_RUNTIME_DIR/enclo`, then
-the temporary-directory fallback `/tmp/enclo-<uid>/connections/<name>`.
+the fallback: `/tmp/enclo-<uid>/connections/<name>` on Linux, or
+`~/.local/state/enclo/run/connections/<name>` (under `$XDG_STATE_HOME` when set) on
+macOS, whose long and periodically cleaned `$TMPDIR` is unsuitable for sockets.
+The macOS fallback is still disposable runtime state, not durable state.
 `--runtime-dir /existing/path` or `ENCLO_RUNTIME_DIR=/existing/path`
 uses `/existing/path/connections/<name>`; use the same root for services,
 shells, and session-management commands. Short paths are required by Unix socket
@@ -821,6 +825,60 @@ and mode 0700; `mkdir -m 700` does not change permissions of an existing directo
 Empty `ENCLO_RUNTIME_DIR` and `ENCLO_CONFIG_DIR` are treated as unset. Use an absolute, short path so
 commands from different working directories share the same sockets. This setting
 only affects the services/session runtime; it does not change profile lookup.
+
+## macOS
+
+Enclo runs on macOS both as a client of external SSH machines and with local
+machines. Requirements: macOS 13 or later (its OpenSSH supports the options enclo
+passes), Xcode command-line tools for the approval dialog, and Podman 4.3 or later
+for local machines.
+
+**Podman machine.** On macOS, Podman runs containers in a `podman machine` VM:
+
+```sh
+podman machine init     # rootless by default; enclo refuses rootful machines
+podman machine start
+```
+
+Enclo uses Podman's default connection; set `CONTAINER_CONNECTION` to choose
+another machine. Before creating a container, it reads the machine's rootless UID
+from `podman info` and reports a stopped or unreachable machine. Linux instead
+always uses the local engine (`--remote=false`).
+
+**Image UID.** `--userns=keep-id` preserves the UID of the machine's Podman user,
+not your Mac account, so the image's SSH user must have that UID. It is usually
+the same as `id -u`; check with:
+
+```sh
+podman info --format '{{(index .Host.IDMappings.UIDMap 0).HostID}}'
+podman build --build-arg DEV_UID="$(podman info --format '{{(index .Host.IDMappings.UIDMap 0).HostID}}')" \
+  -t localhost/enclo-ssh-test:latest -f examples/ssh-machine/Containerfile examples/ssh-machine
+```
+
+**Shared paths.** Bind mounts are resolved inside the machine, so the enclo state
+directory (which holds the SSH bootstrap) and the source of every
+`container.volumes` bind mount must be on paths the machine shares, by default
+your home directory. The default `~/.local/state/enclo` qualifies; named Podman
+volumes, managed homes and instance volumes live in the machine and need no sharing.
+
+**Networking and time.** The SSH port is published on `127.0.0.1` through Podman's
+port forwarding, as on Linux. `timezone = "local"` (the default) is resolved from
+the Mac's `/etc/localtime`, since Podman would otherwise use the machine's zone.
+
+**Linux-only features.** `[gpu]` and `[desktop]` (Wayland and D-Bus) are rejected
+in host profiles. Systemd mode and nested Podman run in the machine's Linux kernel
+as they do on Linux.
+
+**Container helpers.** `mise run build` on macOS builds the Linux helpers
+(`enclo-container-client`, `enclo-web`, `enclo-aws-credentials`) in a Podman
+container for the machine's architecture, and `mise run install` installs them in
+`~/.local/bin/linux/`. Point `client_binary` at the Linux build with an absolute
+path, for example `/Users/me/.local/bin/linux/enclo-container-client`. For an
+external machine with a different architecture, build the helpers there.
+
+**Secrets and logging.** The `keychain` store reads the macOS Keychain, and
+approvals use the native `enclo-secret-approve-macos` dialog. Diagnostics go to
+log files under the runtime directory; there is no journal.
 
 ## Development and verification
 
@@ -1062,7 +1120,8 @@ talk = ["org.freedesktop.portal.Desktop"]
 # address = "unix:path=/path/to/a/private/bus" # defaults to host DBUS_SESSION_BUS_ADDRESS
 ```
 
-All are disabled by default. Changing them requires `host recreate`, as
+All are disabled by default. GPU and desktop settings require a Linux host and are
+rejected on macOS; nested Podman works on both. Changing them requires `host recreate`, as
 with mounts and image selection. They are local Podman features, not features of
 arbitrary external SSH machines. GPU selectors are passed to Podman CDI; the host
 must already have compatible devices/drivers and CDI configuration. Enclo does

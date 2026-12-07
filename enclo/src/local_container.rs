@@ -1,4 +1,5 @@
 //! Local Podman machines. No host systemd, D-Bus, or persistent enclo daemon.
+mod engine;
 mod features;
 mod hostname;
 mod init;
@@ -14,6 +15,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+use engine::podman;
 use tokio::{io::AsyncWriteExt, process::Command};
 
 #[derive(Deserialize, Serialize)]
@@ -230,10 +232,7 @@ impl LocalContainer {
         }
         if let Some(zone) = &config.container.timezone {
             ensure!(
-                zone.split('/').all(|part| !part.is_empty()
-                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b)))
-                    && fs::read(Path::new("/usr/share/zoneinfo").join(zone))
-                        .is_ok_and(|data| data.starts_with(b"TZif")),
+                engine::valid_zone(zone),
                 "container.timezone must be local or an installed IANA timezone such as UTC or Europe/Paris"
             );
         }
@@ -340,6 +339,8 @@ impl LocalContainer {
             );
         }
         let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&config)?));
+        // Also checks that the engine is reachable and rootless before changing anything.
+        let engine_uid = engine::keep_id_uid().await?;
         crate::connection_runtime::prepare(&self.dir)?;
         self.migrate_identity()?;
         let bootstrap = self.state.join("bootstrap");
@@ -446,13 +447,13 @@ impl LocalContainer {
             if let Some(limit) = config.container.pids_limit {
                 cmd.arg(format!("--pids-limit={limit}"));
             }
-            cmd.arg("--tz").arg(config.container.timezone.as_deref().unwrap_or("local"));
+            cmd.arg("--tz").arg(engine::timezone(config.container.timezone.as_deref()));
             if config.systemd.enabled {
                 cmd.arg("--systemd=always");
             } else {
                 cmd.args(["--init", "--systemd=false", "--stop-signal=SIGTERM"]);
             }
-            self.feature_args(&config, &mut cmd)?;
+            self.feature_args(&config, engine_uid, &mut cmd)?;
             // Override image startup so the selected mode is unambiguous.
             cmd.args(["--entrypoint", "/bin/sh"]);
             if config.container.keep_groups {
@@ -473,9 +474,13 @@ impl LocalContainer {
                 .await
                 .with_context(|| match config.ssh.host_port {
                     Some(port) => format!(
-                        "start container with SSH on 127.0.0.1:{port}; the port must be available"
+                        "start container with SSH on 127.0.0.1:{port}; the port must be available{}",
+                        engine::run_failure_hint()
                     ),
-                    None => "start container with an allocated SSH port".into(),
+                    None => format!(
+                        "start container with an allocated SSH port{}",
+                        engine::run_failure_hint()
+                    ),
                 })?;
         }
         let value = self
@@ -553,8 +558,9 @@ impl LocalContainer {
             .await
             .context("SSH user must already exist in the image")?;
         ensure!(
-            String::from_utf8_lossy(&uid).trim() == unsafe { libc::geteuid() }.to_string(),
-            "SSH user must have the host user's UID for keep-id mounts"
+            String::from_utf8_lossy(&uid).trim() == engine_uid.to_string(),
+            "SSH user must have the Podman user's UID ({engine_uid}) for keep-id mounts; \
+             build the image with that UID"
         );
         if config.systemd.enabled {
             output(podman().args(["exec", "--user=0", id, "ssh-keygen", "-A"]))
@@ -594,7 +600,7 @@ impl LocalContainer {
             ]))
             .await?;
         }
-        self.setup_nested(&config, id).await?;
+        self.setup_nested(&config, engine_uid, id).await?;
         let host_key = output(podman().args([
             "exec",
             "--user=0",
@@ -807,11 +813,6 @@ fn private_dir(path: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     crate::connection_runtime::validate(path)
-}
-fn podman() -> Command {
-    let mut command = Command::new("podman");
-    command.arg("--remote=false").kill_on_drop(true);
-    command
 }
 async fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     cmd.kill_on_drop(true).stdin(Stdio::null());

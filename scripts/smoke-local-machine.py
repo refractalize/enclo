@@ -15,9 +15,33 @@ import subprocess
 import ssl
 import socket
 import shutil
+import sys
 import tempfile
 import threading
 import time
+
+LINUX = sys.platform.startswith('linux')
+# Linux uses only the local rootless engine. The macOS client always talks to the
+# selected Podman machine (the default connection, or CONTAINER_CONNECTION).
+PODMAN = ['podman'] + (['--remote=false'] if LINUX else [])
+
+
+def engine_uid():
+    """The UID that keep-id preserves: the rootless Podman user's UID."""
+    if LINUX:
+        return os.getuid()
+    info = json.loads(subprocess.run([*PODMAN, 'info', '--format', 'json'], capture_output=True,
+                                     text=True, check=True, timeout=60).stdout)
+    return next(m['host_id'] for m in info['host']['idMappings']['uidmap'] if m['container_id'] == 0)
+
+
+def scratch_parent():
+    """Where to create the test root. $TMPDIR on macOS is too long for socket paths."""
+    if LINUX:
+        return None
+    parent = Path.home() / '.cache'
+    parent.mkdir(mode=0o700, exist_ok=True)
+    return parent
 
 
 def main():
@@ -38,12 +62,14 @@ def main():
     args = parser.parse_args()
     if args.nested_proc_mount == 'host' and not args.nested_podman:
         parser.error('--nested-proc-mount=host requires --nested-podman')
+    if not LINUX and (args.nvidia or args.desktop_dbus):
+        parser.error('--nvidia and --desktop-dbus require a Linux host')
     if args.nested_podman or args.container_init:
         args.managed_home = True
     binary = args.binary.resolve(strict=True)
     processes = []
     report = {}
-    with tempfile.TemporaryDirectory(prefix='ecs-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='ecs-', dir=scratch_parent()) as temporary:
         root = Path(temporary)
         config = root / 'config'
         runtime = root / 'runtime'
@@ -247,7 +273,7 @@ def main():
                 assert 'SMOKE_TOKEN' in ordinary.stdout
                 report['plain_ssh_client'] = 'user-local executable discovers services without session environment'
 
-            assert shell('id', '-u').stdout.strip() == str(os.getuid())
+            assert shell('id', '-u').stdout.strip() == str(engine_uid())
             if args.container_init:
                 assert shell('cat', '/persistent/container-init-count').stdout == 'initialized\n'
                 cli('host', 'init', 'dev')
@@ -256,7 +282,7 @@ def main():
                 assert shell('cat', '/persistent/container-init-count').stdout == 'initialized\ninitialized\n'
                 if args.systemd:
                     shell('test', '-f', f'/var/lib/systemd/linger/{args.ssh_user}')
-                    assert shell('systemctl', 'is-active', f'user@{os.getuid()}.service').stdout.strip() == 'active'
+                    assert shell('systemctl', 'is-active', f'user@{engine_uid()}.service').stdout.strip() == 'active'
             if args.nvidia:
                 assert 'GPU' in shell('nvidia-smi', '-L').stdout
                 report['nvidia'] = 'GPU discovered'
@@ -345,7 +371,7 @@ def main():
             assert restarted['container_id'] == initial['container_id']
             assert restarted['running'] and restarted['port'] > 0
             if args.container_init:
-                result = subprocess.run(['podman', '--remote=false', 'exec', restarted['container_id'], 'cat', '/persistent/container-init-count'], capture_output=True, text=True, check=True)
+                result = subprocess.run([*PODMAN, 'exec', restarted['container_id'], 'cat', '/persistent/container-init-count'], capture_output=True, text=True, check=True)
                 assert result.stdout == 'initialized\ninitialized\n'
             report['restarted_endpoint'] = restarted
             assert identity == (state / 'client_ed25519').read_bytes()
@@ -372,7 +398,7 @@ def main():
                 assert shell('cat', '/persistent/container-init-count').stdout == 'initialized\ninitialized\ninitialized\n'
                 if args.systemd:
                     shell('test', '-f', f'/var/lib/systemd/linger/{args.ssh_user}')
-                    assert shell('systemctl', 'is-active', f'user@{os.getuid()}.service').stdout.strip() == 'active'
+                    assert shell('systemctl', 'is-active', f'user@{engine_uid()}.service').stdout.strip() == 'active'
                 report['container_init'] = 'runs after home init, skips restart, reruns explicitly and on recreation'
             if args.fixed_ssh_port:
                 assert recreated['port'] == fixed_port
@@ -402,7 +428,7 @@ def main():
                 assert shell('podman', '--remote=false', 'run', '--rm', '--network=none', '--rootfs', '/tmp/inner-root', '/bin/sh', '-c', 'printf nested-ran').stdout == 'nested-ran'
             if args.nvidia:
                 assert 'GPU' in shell('nvidia-smi', '-L').stdout
-            changed = subprocess.run(['podman', '--remote=false', 'exec', recreated['container_id'], 'printenv', 'ENCLO_SMOKE_REVISION'], capture_output=True, text=True, check=True, timeout=10)
+            changed = subprocess.run([*PODMAN, 'exec', recreated['container_id'], 'printenv', 'ENCLO_SMOKE_REVISION'], capture_output=True, text=True, check=True, timeout=10)
             assert changed.stdout.strip() == '2'
             tunnel()
             secrets_check()
@@ -412,13 +438,13 @@ def main():
             cli('host', 'remove', 'dev')
             assert data('host', 'status', 'dev') is None
             assert identity == (state / 'client_ed25519').read_bytes()
-            subprocess.run(['podman', '--remote=false', 'volume', 'exists', volume], check=True, timeout=10)
+            subprocess.run([*PODMAN, 'volume', 'exists', volume], check=True, timeout=10)
             report['recreated_endpoint'] = recreated
             report['result'] = 'passed'
             print(json.dumps(report, indent=2), flush=True)
         except BaseException:
             # Only read logs from this test's uniquely named container.
-            subprocess.run(['podman', '--remote=false', 'logs', '--tail=60', container_name],
+            subprocess.run([*PODMAN, 'logs', '--tail=60', container_name],
                            timeout=15, check=False)
             raise
         finally:
@@ -437,10 +463,10 @@ def main():
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-            exists = subprocess.run(['podman', '--remote=false', 'container', 'exists', container_name],
+            exists = subprocess.run([*PODMAN, 'container', 'exists', container_name],
                                     timeout=15, check=False)
             if exists.returncode == 0:
-                subprocess.run(['podman', '--remote=false', 'rm', '--force', container_name],
+                subprocess.run([*PODMAN, 'rm', '--force', container_name],
                                timeout=60, check=True, stdout=subprocess.DEVNULL)
             elif exists.returncode != 1:
                 raise RuntimeError(f'could not verify cleanup of {container_name}')
@@ -448,9 +474,9 @@ def main():
             if args.managed_home:
                 cleanup_volumes.append(f'enclo-home-{scope[:12]}-dev')
             for volume in cleanup_volumes:
-                volume_exists = subprocess.run(['podman', '--remote=false', 'volume', 'exists', volume], timeout=15, check=False)
+                volume_exists = subprocess.run([*PODMAN, 'volume', 'exists', volume], timeout=15, check=False)
                 if volume_exists.returncode == 0:
-                    subprocess.run(['podman', '--remote=false', 'volume', 'rm', volume], timeout=30, check=True, stdout=subprocess.DEVNULL)
+                    subprocess.run([*PODMAN, 'volume', 'rm', volume], timeout=30, check=True, stdout=subprocess.DEVNULL)
                 elif volume_exists.returncode != 1:
                     raise RuntimeError(f'could not verify cleanup of {volume}')
             print('Removed smoke-test container, volume, state and runtime; image retained.', flush=True)
