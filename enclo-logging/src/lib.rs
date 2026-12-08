@@ -183,8 +183,9 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || tracing::warn!("test diagnostic"));
         let (mut peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
+        // The writer is already closed; macOS rejects socket options on such a
+        // connection with EINVAL, and reading then cannot block anyway.
+        let _ = peer.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let mut text = String::new();
         peer.read_to_string(&mut text).unwrap();
         assert!(text.starts_with("enclo\n\n6\n1\n0\n0\n0\n<4>component=test "));

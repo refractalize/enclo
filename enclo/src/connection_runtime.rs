@@ -47,11 +47,25 @@ pub fn connections_dir(root: Option<&Path>) -> PathBuf {
         .or_else(|| {
             std::env::var_os("XDG_RUNTIME_DIR").map(|root| PathBuf::from(root).join("enclo"))
         });
-    let base = match base {
-        Some(root) => root,
-        None => std::env::temp_dir().join(format!("enclo-{}", unsafe { libc::geteuid() })),
-    };
-    base.join("connections")
+    base.unwrap_or_else(default_base).join("connections")
+}
+
+/// Fallback runtime root when neither an explicit root nor XDG_RUNTIME_DIR is set.
+fn default_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        // macOS has no XDG_RUNTIME_DIR, and its long $TMPDIR is pruned periodically,
+        // which could delete live sockets. Contents remain disposable runtime state.
+        std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+                    .join(".local/state")
+            })
+            .join("enclo/run")
+    } else {
+        std::env::temp_dir().join(format!("enclo-{}", unsafe { libc::geteuid() }))
+    }
 }
 
 /// Discover private named runtime directories, independent of profile files.
@@ -91,6 +105,13 @@ pub fn prepare(dir: &Path) -> Result<()> {
     // All three components are private; never follow an existing symlink.
     let connections = dir.parent().unwrap();
     let base = connections.parent().unwrap();
+    // The default macOS root lives below the state directory, which may not exist yet.
+    // Explicit roots keep requiring an existing parent.
+    if cfg!(target_os = "macos") && base == default_base() {
+        if let Some(parent) = base.parent() {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
+    }
     for path in [base, connections, dir] {
         match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => (),

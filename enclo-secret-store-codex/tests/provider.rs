@@ -47,7 +47,7 @@ from pathlib import Path
 home=Path(os.environ['CODEX_HOME'])
 native_lock=open(home/'auth.lock','a')
 fcntl.flock(native_lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
-assert str(home)==os.getcwd()
+assert os.path.realpath(home)==os.getcwd()  # macOS /var is a symlink
 assert sys.argv[1:]==['-c','cli_auth_credentials_store="file"','app-server','--stdio']
 with open(home/'refresh-count','a') as f: f.write('refresh\n')
 for line in sys.stdin:

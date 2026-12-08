@@ -1,0 +1,27 @@
+name: macOS
+
+# Builds and tests the host tools on macOS. Tests use fake Podman and isolated
+# roots; real Podman machine smoke tests remain opt-in (scripts/smoke-local-machine.py).
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    env:
+      ENCLO_LOG_TARGET: file
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --workspace --all-targets
+      - name: Build approval dialog
+        run: |
+          swiftc -O enclo-secret-approve-macos/main.swift \
+            -framework AppKit -framework LocalAuthentication \
+            -o target/debug/enclo-secret-approve-macos
+      - name: Test
+        run: cargo test --workspace --no-fail-fast

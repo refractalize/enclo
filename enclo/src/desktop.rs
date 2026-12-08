@@ -40,6 +40,10 @@ impl DesktopConfig {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            cfg!(target_os = "linux") || self.disabled(),
+            "desktop integration (Wayland and D-Bus) requires a Linux host; remove [desktop] from this host profile"
+        );
+        ensure!(
             self.dbus.enabled
                 || (self.dbus.talk.is_empty()
                     && self.dbus.call.is_empty()
@@ -81,6 +85,7 @@ pub struct Desktop {
 }
 impl Desktop {
     pub async fn start(plan: Plan) -> Result<Self> {
+        plan.config.validate()?;
         crate::connection_runtime::validate(&plan.directory)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -109,6 +114,8 @@ impl Desktop {
                 Err(e) => return Err(e.into()),
             }
         }
+        // Validation rejects Wayland on other platforms before this point.
+        #[cfg(target_os = "linux")]
         if service.plan.config.wayland {
             let path = sockets.join("wayland");
             let app = service.plan.app_id.clone();

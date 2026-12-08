@@ -51,6 +51,15 @@ impl Config {
     pub(super) fn validate_features(&self) -> Result<()> {
         self.desktop.validate()?;
         ensure!(
+            cfg!(target_os = "linux") || self.gpu.disabled(),
+            "[gpu] passthrough requires a Linux host; remove it from this host profile"
+        );
+        // Podman's remote client (always used on macOS) rejects keep-groups.
+        ensure!(
+            cfg!(target_os = "linux") || !self.container.keep_groups,
+            "container.keep_groups requires a Linux host; remove it from this host profile"
+        );
+        ensure!(
             self.nested_podman.enabled || self.nested_podman.proc_mount.is_private(),
             "nested_podman.proc_mount requires nested_podman.enabled=true"
         );
@@ -111,7 +120,7 @@ impl Config {
     }
 }
 impl LocalContainer {
-    pub(super) fn feature_args(&self, config: &Config, cmd: &mut Command) -> Result<()> {
+    pub(super) fn feature_args(&self, config: &Config, uid: u32, cmd: &mut Command) -> Result<()> {
         for device in &config.gpu.nvidia {
             cmd.arg(format!("--device=nvidia.com/gpu={device}"));
         }
@@ -143,7 +152,6 @@ impl LocalContainer {
         if config.gpu.drm && !config.container.keep_groups {
             cmd.arg("--group-add=keep-groups");
         }
-        let uid = unsafe { libc::geteuid() };
         let mut env = BTreeMap::new();
         if config.nested_podman.enabled {
             cmd.args([
@@ -203,7 +211,7 @@ impl LocalContainer {
         }
         Ok(())
     }
-    pub(super) async fn setup_nested(&self, config: &Config, id: &str) -> Result<()> {
+    pub(super) async fn setup_nested(&self, config: &Config, engine_uid: u32, id: &str) -> Result<()> {
         if !config.nested_podman.enabled {
             return Ok(());
         }
@@ -220,8 +228,8 @@ impl LocalContainer {
             let uid: u32 = fields[2].parse()?;
             let gid: u32 = fields[3].parse()?;
             let home = fields[5];
-            ensure!(uid != 0 && uid == unsafe { libc::geteuid() },
-                "nested Podman SSH user must be non-root and have the host UID for keep-id mapping");
+            ensure!(uid != 0 && uid == engine_uid,
+                "nested Podman SSH user must be non-root and have the Podman user's UID ({engine_uid}) for keep-id mapping");
             ensure!(Path::new(home).is_absolute() && home != "/"
                 && !home.chars().any(char::is_control)
                 && Path::new(home).components().all(|c| matches!(c,

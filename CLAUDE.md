@@ -25,6 +25,9 @@ Some integration tests require local sockets and are explicitly ignored by defau
 
 - `enclo/src/local_container*`: local Podman host lifecycle, persistent volumes,
   SSH identities, systemd, nested Podman, and GPU/desktop configuration.
+  `local_container/engine.rs` holds the platform split: Linux uses the local engine
+  (`--remote=false`); macOS uses a rootless `podman machine` and its UID. GPU and
+  desktop integration are Linux-only.
 - `enclo/src/connection*`: OpenSSH transport, connection supervisors, host secrets,
   proxy and skill preparation, reload/restart, and independent shells.
 - `enclo/src/session_registry.rs`: live session-owner sockets; no PID-file liveness.
