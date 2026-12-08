@@ -3,6 +3,7 @@ mod features;
 mod hostname;
 mod init;
 pub mod instance_volumes;
+mod rename;
 mod ssh_export;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};

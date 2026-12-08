@@ -159,6 +159,15 @@ enum HostAction {
         )]
         force: bool,
     },
+    /// Rename a stopped host: copy its volumes, move its identity and profile
+    ///
+    /// The old container's writable layer is discarded, as with recreate. Volumes
+    /// are copied to the new name and the originals are kept for you to remove.
+    /// Connection profiles targeting the old host are updated.
+    Rename {
+        name: String,
+        new_name: String,
+    },
     /// Replace with current config/image; discard writable layer, keep named volumes
     Recreate {
         name: String,
@@ -281,8 +290,38 @@ async fn main() -> Result<()> {
                 );
                 return Ok(());
             }
+            if let HostAction::Rename { name, new_name } = &action {
+                let open = |name: &str| {
+                    enclo::local_container::LocalContainer::new(
+                        name,
+                        &config_dir(),
+                        runtime_dir.as_deref(),
+                        cli.state_dir.as_deref(),
+                    )
+                };
+                let report = open(name)?.rename(&open(new_name)?).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                for path in &report.unchanged_connections {
+                    eprintln!(
+                        "Warning: {} still targets host '{}'; it is a symlink or could not be parsed, so update [target] host in its source",
+                        path.display(),
+                        report.from
+                    );
+                }
+                if !report.volumes.is_empty() {
+                    eprintln!(
+                        "Copied {} volume(s). After checking host '{}', remove the originals with: podman volume rm {}",
+                        report.volumes.len(),
+                        report.to,
+                        report.volumes.iter().map(|v| v.from.as_str()).collect::<Vec<_>>().join(" ")
+                    );
+                }
+                return Ok(());
+            }
             let (operation, name, force) = match action {
-                HostAction::Export { .. } | HostAction::VolumeInit { .. } => unreachable!(),
+                HostAction::Export { .. }
+                | HostAction::VolumeInit { .. }
+                | HostAction::Rename { .. } => unreachable!(),
                 HostAction::HomeInit { name, rerun } => ("home-init", Some(name), rerun),
                 HostAction::Init { name, rerun } => ("init", Some(name), rerun),
                 HostAction::Start(selected) => ("start", selected.name, false),
