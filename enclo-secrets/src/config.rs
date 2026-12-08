@@ -163,6 +163,9 @@ impl Config {
             }
         }
 
+        crate::access::validate(&self.secrets.access)
+            .map_err(|error| anyhow::anyhow!("{error} in {}", path.display()))?;
+
         if !self.secrets.socket.enabled && !self.proxy.enabled {
             anyhow::bail!(
                 "at least one of secrets.socket or proxy must be enabled in {}",

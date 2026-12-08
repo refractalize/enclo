@@ -195,7 +195,11 @@ path    = ""     # optional override
 
 ### `[secrets.access]`
 
-Controls which secrets can be fetched via the socket API. Patterns are wildcard-matched against the secret name (query parameters are stripped).
+Controls which secrets can be fetched via the socket API. Entries use the same
+syntax as route patterns: the secret name is wildcard-matched, and an entry
+without a query ignores the request's query. An entry with query constraints,
+such as `AWS_CREDENTIALS?profile=staging-readonly-*`, also requires every
+constraint to match a decoded request parameter value.
 
 ```toml
 [secrets.access]
@@ -213,11 +217,28 @@ deny  = ["INTERNAL_*"]
 |---|---|---|---|
 | `mode` | `"deny-all"` \| `"allow-all"` | `"deny-all"` | Base policy |
 | `allow` | array of strings | `[]` | Patterns explicitly allowed. Only used in `deny-all` mode. |
-| `deny` | array of strings | `[]` | Patterns explicitly denied. Only used in `allow-all` mode. |
+| `deny` | array of strings | `[]` | Patterns explicitly denied. Applies in both modes. |
 
 In `"deny-all"` mode, a secret must match at least one `allow` pattern and must not match any `deny` pattern.
 
 In `"allow-all"` mode, a secret is permitted unless it matches a `deny` pattern. (The `allow` list has no effect in this mode.)
+
+To limit which AWS profiles a container can request, list only constrained
+entries. A bare `AWS_CREDENTIALS` entry alongside them still allows every profile.
+
+```toml
+[secrets.access]
+mode  = "deny-all"
+allow = ["AWS_CREDENTIALS?profile=staging-readonly-*"]
+deny  = ["AWS_CREDENTIALS?profile=*admin*"]
+```
+
+A query constraint matches when any repeated value matches, so a deny entry
+blocks a request that names a denied value anywhere. A request whose query
+cannot be decoded matches no constrained `allow` entry and every constrained
+`deny` entry. The aws-vault backend separately rejects names with more than one
+`profile` parameter, so a request cannot pass an allow entry with one profile
+and fetch another. Malformed entries are rejected when the configuration loads.
 
 ---
 

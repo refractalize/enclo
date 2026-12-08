@@ -108,7 +108,14 @@ async fn handle_connection(
             AccessPolicy::new(&cfg.secrets.access)
         };
 
-        let permitted = trusted || policy.is_permitted(&req.name);
+        let permitted = trusted
+            || match &policy {
+                Ok(policy) => policy.is_permitted(&req.name),
+                Err(error) => {
+                    tracing::error!(error = %error, "invalid access policy; denying request");
+                    false
+                }
+            };
         let result = if permitted {
             let r = store.get(&req.name).await;
             match &r {

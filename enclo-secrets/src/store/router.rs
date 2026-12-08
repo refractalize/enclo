@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{cell::OnceCell, collections::HashMap, sync::Arc};
 
 use wildmatch::WildMatch;
 
@@ -18,9 +18,56 @@ pub struct CompiledRoute {
     cache: Option<Arc<Cache>>,
 }
 
-struct CompiledPattern {
+/// A secret-name pattern with optional query constraints, such as
+/// `AWS_CREDENTIALS?profile=staging-*`. Shared by routes and access lists.
+pub(crate) struct CompiledPattern {
     secret: WildMatch,
     parameters: Vec<ParameterPattern>,
+}
+
+impl CompiledPattern {
+    pub(crate) fn compile(pattern: &str) -> anyhow::Result<Self> {
+        compile_pattern(pattern)
+    }
+
+    /// Matches the secret name, then every query constraint against any
+    /// decoded request value. The query is parsed only when a constraint needs
+    /// it, so a malformed query fails only patterns that inspect it.
+    pub(crate) fn matches(&self, request: &RequestName<'_>) -> Result<bool, String> {
+        if !self.secret.matches(request.secret) {
+            return Ok(false);
+        }
+        if self.parameters.is_empty() {
+            return Ok(true);
+        }
+        let request_parameters = request.parameters()?;
+        Ok(self.parameters.iter().all(|constraint| {
+            request_parameters
+                .iter()
+                .any(|(name, value)| name == &constraint.name && constraint.value.matches(value))
+        }))
+    }
+}
+
+/// A requested secret name split into its name and lazily decoded query.
+pub(crate) struct RequestName<'a> {
+    secret: &'a str,
+    query: &'a str,
+    parameters: OnceCell<Result<Vec<(String, String)>, String>>,
+}
+
+impl<'a> RequestName<'a> {
+    pub(crate) fn new(name: &'a str) -> Self {
+        let (secret, query) = name.split_once('?').unwrap_or((name, ""));
+        Self { secret, query, parameters: OnceCell::new() }
+    }
+
+    fn parameters(&self) -> Result<&[(String, String)], String> {
+        self.parameters
+            .get_or_init(|| parse_request_parameters(self.query))
+            .as_deref()
+            .map_err(Clone::clone)
+    }
 }
 
 struct ParameterPattern {
@@ -48,28 +95,12 @@ impl Router {
     }
 
     pub fn resolve(&self, name: &str) -> Result<Option<ResolvedRoute>, String> {
-        let (secret, query) = name.split_once('?').unwrap_or((name, ""));
-        let mut parameters = None;
+        let request = RequestName::new(name);
 
         for route in &self.routes {
             let mut matched = false;
             for pattern in &route.patterns {
-                if !pattern.secret.matches(secret) {
-                    continue;
-                }
-                if pattern.parameters.is_empty() {
-                    matched = true;
-                    break;
-                }
-                let request_parameters = match &parameters {
-                    Some(parameters) => parameters,
-                    None => parameters.insert(parse_request_parameters(query)?),
-                };
-                if pattern.parameters.iter().all(|constraint| {
-                    request_parameters.iter().any(|(name, value)| {
-                        name == &constraint.name && constraint.value.matches(value)
-                    })
-                }) {
+                if pattern.matches(&request)? {
                     matched = true;
                     break;
                 }
@@ -216,18 +247,10 @@ mod tests {
     use super::*;
 
     fn matches(pattern: &str, request: &str) -> bool {
-        let pattern = compile_pattern(pattern).unwrap();
-        let (secret, query) = request.split_once('?').unwrap_or((request, ""));
-        pattern.secret.matches(secret)
-            && (pattern.parameters.is_empty()
-                || {
-                    let parameters = parse_request_parameters(query).unwrap();
-                    pattern.parameters.iter().all(|constraint| {
-                        parameters.iter().any(|(name, value)| {
-                            name == &constraint.name && constraint.value.matches(value)
-                        })
-                    })
-                })
+        compile_pattern(pattern)
+            .unwrap()
+            .matches(&RequestName::new(request))
+            .unwrap()
     }
 
     #[test]
