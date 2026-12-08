@@ -3,6 +3,15 @@
 use rand_core::RngCore;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
+/// macOS $TMPDIR is too long for the socket paths these fixtures derive.
+fn scratch_root() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -11,7 +20,7 @@ impl Drop for Fixture {
 }
 #[test]
 fn runtime_override_precedence_applies_to_services_and_sessions() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
+    let fixture = Fixture(scratch_root().join(format!(
         "enclo-env-{}-{:x}",
         std::process::id(),
         rand_core::OsRng.next_u64()
@@ -62,7 +71,7 @@ fn runtime_override_precedence_applies_to_services_and_sessions() {
 
 #[test]
 fn config_override_is_an_application_root_and_flag_wins() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
+    let fixture = Fixture(scratch_root().join(format!(
         "enclo-cfg-{}-{:x}",
         std::process::id(),
         rand_core::OsRng.next_u64()
@@ -103,6 +112,8 @@ fn config_override_is_an_application_root_and_flag_wins() {
                 "work",
             ])
             .env("HOME", &home)
+            // A short runtime root keeps socket paths valid whatever HOME is.
+            .env("ENCLO_RUNTIME_DIR", fixture.0.join("r"))
             .env_remove("ENCLO_CONFIG_DIR")
             .env_remove("XDG_CONFIG_HOME");
             if let Some(root) = flag {
@@ -129,7 +140,7 @@ fn config_override_is_an_application_root_and_flag_wins() {
 
 #[test]
 fn missing_session_profile_names_the_selected_configuration_path() {
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch_root().join(format!(
         "enclo-missing-{}",
         rand_core::RngCore::next_u64(&mut rand_core::OsRng)
     ));
@@ -148,7 +159,7 @@ fn missing_session_profile_names_the_selected_configuration_path() {
 
 #[test]
 fn logging_override_is_validated_without_polluting_command_output() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
+    let fixture = Fixture(scratch_root().join(format!(
         "enclo-logging-env-{}-{:x}",
         std::process::id(),
         rand_core::OsRng.next_u64()

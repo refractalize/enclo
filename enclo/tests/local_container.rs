@@ -21,6 +21,8 @@ impl Fixture {
         for sub in ["bin", "config/hosts", "config/connections"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
+        // macOS temp_dir() is under /var, a symlink to /private/var; enclo resolves it.
+        let dir = dir.canonicalize().unwrap();
         fs::write(dir.join("config/hosts/dev.toml"), "[container]\nimage='fixture:latest'\nvolumes=['volume:/home/dev']\n[ssh]\nuser='dev'\n").unwrap();
         fs::write(
             dir.join("config/connections/work.toml"),
@@ -34,7 +36,7 @@ root = Path(os.environ['FIXTURE'])
 a = sys.argv[1:]
 # Linux pins the local engine; the macOS client always uses its Podman machine.
 if sys.platform.startswith('linux'): assert a.pop(0) == '--remote=false', a
-else: assert '--remote=false' not in a, a
+else: assert a[:1] != ['--remote=false'], a  # nested podman inside the container may pin it
 if a[:1] == ['info']:
     print(json.dumps({'host': {'security': {'rootless': True}, 'idMappings': {'uidmap': [
         {'container_id': 0, 'host_id': os.getuid(), 'size': 1}]}}}))

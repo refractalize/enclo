@@ -115,6 +115,11 @@ def main():
         env = dict(os.environ, ENCLO_LOG_TARGET="file", ENCLO_CONFIG_DIR=str(config), ENCLO_RUNTIME_DIR=str(runtime), ENCLO_STATE_DIR=str(root / "state"))
         # Avoid shell/mise shims and inherited config-root overrides.
         env['PATH'] = '/usr/bin:/bin'
+        if not LINUX:
+            # macOS Podman (Homebrew or the installer) lives outside /usr/bin.
+            podman_path = shutil.which('podman')
+            assert podman_path, 'podman is not on PATH'
+            env['PATH'] = str(Path(podman_path).resolve().parent) + ':' + env['PATH']
 
         proxy_requests = []
         tls_server = None
