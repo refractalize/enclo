@@ -54,6 +54,11 @@ impl Config {
             cfg!(target_os = "linux") || self.gpu.disabled(),
             "[gpu] passthrough requires a Linux host; remove it from this host profile"
         );
+        // Podman's remote client (always used on macOS) rejects keep-groups.
+        ensure!(
+            cfg!(target_os = "linux") || !self.container.keep_groups,
+            "container.keep_groups requires a Linux host; remove it from this host profile"
+        );
         ensure!(
             self.nested_podman.enabled || self.nested_podman.proc_mount.is_private(),
             "nested_podman.proc_mount requires nested_podman.enabled=true"

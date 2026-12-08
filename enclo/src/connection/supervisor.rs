@@ -237,7 +237,7 @@ async fn run_inner(
     startup: &mut Option<UnixStream>,
 ) -> Result<()> {
     let runtime = Runtime::resolve(path, root)?;
-    let path = path.canonicalize()?;
+    let path = crate::connection_runtime::resolve_profile(path)?;
     let mut profile = ConnectionProfile::load(&path)?;
     let source_revision = Some(profile_revision(&profile)?);
     // Own the supervisor namespace before provisioning a machine.
@@ -363,8 +363,7 @@ pub async fn ensure_running(
     config_root: &Path,
     state_root: Option<&Path>,
 ) -> Result<()> {
-    let path = path
-        .canonicalize()
+    let path = crate::connection_runtime::resolve_profile(path)
         .with_context(|| format!("resolve connection profile {}", path.display()))?;
     let runtime = Runtime::resolve(&path, root)?;
     crate::connection_runtime::prepare(&runtime.dir)?;

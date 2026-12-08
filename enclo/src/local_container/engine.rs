@@ -29,10 +29,17 @@ pub(super) async fn keep_id_uid() -> Result<u32> {
         UID.get_or_try_init(|| async {
             let info = output(podman().args(["info", "--format", "json"]))
                 .await
-                .context(
-                    "cannot reach the Podman machine; start it with `podman machine start` \
-                     (select another machine with CONTAINER_CONNECTION)",
-                )?;
+                .map_err(|error| {
+                    let missing = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                    error.context(if missing {
+                        "podman was not found on PATH; install Podman 4.3 or later"
+                    } else {
+                        "cannot reach the Podman machine; start it with `podman machine start` \
+                         (select another machine with CONTAINER_CONNECTION)"
+                    })
+                })?;
             uid_from_info(&serde_json::from_slice(&info).context("parse podman info")?)
         })
         .await

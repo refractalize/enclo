@@ -21,7 +21,7 @@ pub async fn start(
     state_root: Option<&Path>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let path = path.canonicalize().with_context(|| {
+    let path = crate::connection_runtime::resolve_profile(path).with_context(|| {
         format!(
             "resolve connection profile {}; check --config-dir or ENCLO_CONFIG_DIR",
             path.display()

@@ -6,6 +6,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Resolve a connection profile's directory but keep its file name. The
+/// connection name comes from the file name, and a profile may be a symlink
+/// (for example a dotfile manager's `default.toml##class.x` alternate) whose
+/// target has a different name.
+pub fn resolve_profile(profile: &Path) -> std::io::Result<PathBuf> {
+    let name = profile.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "connection profile path has no file name",
+        )
+    })?;
+    let parent = match profile.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let resolved = parent.canonicalize()?.join(name);
+    // Follows the link: fails like canonicalize() when the profile is missing.
+    fs::metadata(&resolved)?;
+    Ok(resolved)
+}
+
 pub fn directory(profile: &Path, root: Option<&Path>) -> Result<PathBuf> {
     let name = profile
         .file_stem()
@@ -128,5 +149,21 @@ mod tests {
         ] {
             assert!(directory(Path::new(name), root).is_err());
         }
+    }
+
+    #[test]
+    fn symlinked_profiles_keep_their_own_name() {
+        let dir = std::env::temp_dir().join(format!("enclo-profile-link-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("default.toml##class.macbook"), "").unwrap();
+        let link = dir.join("default.toml");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink("default.toml##class.macbook", &link).unwrap();
+        let resolved = resolve_profile(&link).unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "default.toml");
+        assert_eq!(resolved.parent().unwrap(), dir.canonicalize().unwrap());
+        assert!(directory(&resolved, Some(Path::new("/tmp"))).is_ok());
+        assert!(resolve_profile(&dir.join("missing.toml")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
