@@ -6,6 +6,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// An absolute path to an existing connection profile that keeps the profile's
+/// own file name. Only the directory is canonicalized: the connection name is
+/// the profile file stem, so a symlinked profile (for example a dotfiles
+/// manager's `NAME.toml -> NAME.toml##class.host`) keeps the name it was
+/// selected by rather than taking its target's.
+pub fn profile_path(path: &Path) -> Result<PathBuf> {
+    fs::metadata(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("profile path has no file name"))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok(parent.canonicalize()?.join(name))
+}
+
 pub fn directory(profile: &Path, root: Option<&Path>) -> Result<PathBuf> {
     let name = profile
         .file_stem()
@@ -107,5 +124,22 @@ mod tests {
         ] {
             assert!(directory(Path::new(name), root).is_err());
         }
+    }
+
+    #[test]
+    fn symlinked_profiles_keep_their_selected_name() {
+        let dir = std::env::temp_dir().join(format!("enclo-profile-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("work.toml##class.host"), "").unwrap();
+        std::os::unix::fs::symlink("work.toml##class.host", dir.join("work.toml")).unwrap();
+        let path = profile_path(&dir.join("work.toml")).unwrap();
+        assert_eq!(path, dir.canonicalize().unwrap().join("work.toml"));
+        assert_eq!(
+            directory(&path, Some(Path::new("/tmp"))).unwrap(),
+            Path::new("/tmp/connections/work")
+        );
+        assert!(profile_path(&dir.join("missing.toml")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

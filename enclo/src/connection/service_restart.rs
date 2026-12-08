@@ -71,7 +71,8 @@ pub async fn restart(
     state_root: Option<&Path>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let path = path.canonicalize().context("resolve connection profile")?;
+    let path =
+        crate::connection_runtime::profile_path(path).context("resolve connection profile")?;
     ConnectionProfile::load(&path)?;
     let _lock = startup_lock(&path, root).await?;
     if request(&path, root, "status").await?["supervisor_running"] == true {
