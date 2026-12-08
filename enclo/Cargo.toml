@@ -29,6 +29,9 @@ rustls-native-certs = "0.7"
 rand_core = { version = "0.6", features = ["getrandom"] }
 tracing = "0.1"
 which = "7"
+
+# Desktop integration is Linux-only (Wayland security contexts and xdg-dbus-proxy).
+[target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 

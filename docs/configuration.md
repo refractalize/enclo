@@ -15,7 +15,8 @@ Configuration-root precedence is `--config-dir`, nonempty `ENCLO_CONFIG_DIR`,
 `$XDG_CONFIG_HOME/enclo`, then `~/.config/enclo`. State uses `--state-dir`,
 `ENCLO_STATE_DIR`, then `$XDG_STATE_HOME/enclo` or `~/.local/state/enclo`.
 Runtime uses `--runtime-dir`, `ENCLO_RUNTIME_DIR`, then `$XDG_RUNTIME_DIR/enclo`
-(or the private temporary fallback). These overrides name application roots.
+(or a private fallback: the temporary directory on Linux, `$XDG_STATE_HOME/enclo/run`
+or `~/.local/state/enclo/run` on macOS). These overrides name application roots.
 
 A minimal host profile:
 

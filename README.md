@@ -92,6 +92,10 @@ to build Linux container helpers, staging them in `target/release/linux`. The
 installer copies these prebuilt artifacts. Native macOS
 artifacts must be built in a macOS build environment.
 
+On macOS, local hosts run in a rootless `podman machine` VM; GPU and desktop
+integration remain Linux-only. See [macOS](docs/ssh-environments.md#macos) for
+image UIDs, shared paths, and helper binaries.
+
 No host Enclo daemon, D-Bus activation service, or LaunchAgent is installed.
 Before upgrading an older installation, follow the [migration guide](docs/migrate-ssh-profiles.md).
 

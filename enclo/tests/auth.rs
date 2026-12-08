@@ -14,6 +14,8 @@ impl Fixture {
         for path in ["bin", "home/.codex", "data"] {
             fs::create_dir_all(root.join(path)).unwrap();
         }
+        // macOS temp_dir() is under /var, a symlink to /private/var; enclo resolves it.
+        let root = root.canonicalize().unwrap();
         fs::write(
             root.join("home/.codex/auth.json"),
             "host login remains unchanged",
