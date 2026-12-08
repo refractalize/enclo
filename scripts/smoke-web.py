@@ -41,6 +41,128 @@ def free_port():
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
 
+def check_https(root, binaries, env, target_port, expected_body):
+    """Use a separate connection to the same target and an isolated local Caddy CA."""
+    admin, public, plain = free_port(), free_port(), free_port()
+    name = 'https-' + os.urandom(4).hex()
+    directory = root / name
+    directory.mkdir()
+    profile = directory / (name + '.toml')
+    trust = directory / 'preview-root.pem'
+    # Connect to the same container without claiming its managed desktop a second time.
+    ssh_config = subprocess.check_output([binaries/'enclo','host','export','default','--ssh-alias',name],env=env,text=True,timeout=30)
+    (directory/'ssh_config').write_text(ssh_config)
+    profile.write_text(f'''[target]
+ssh="{name}"
+config="ssh_config"
+[services]
+client_binary="{binaries}/enclo-container-client"
+[services.web]
+allow_https=true
+namespace="{name}"
+admin="127.0.0.1:{admin}"
+server="preview"
+http_port={plain}
+https_port={public}
+ca_certificate="preview-root.pem"
+''')
+    fallback = {"handle":[{"handler":"static_response","status_code":404}]}
+    config = {
+        "admin":{"listen":f"127.0.0.1:{admin}", "config":{"persist":False}},
+        "apps":{
+            "pki":{"certificate_authorities":{"local":{"install_trust":False}}},
+            "tls":{"automation":{"policies":[{"issuers":[{"module":"internal"}]}]}},
+            "http":{"http_port":plain,"https_port":public,"servers":{
+                "preview":{"listen":[f"127.0.0.1:{plain}"],"automatic_https":{"disable":True},"routes":[fallback]},
+                "preview-https":{
+                "listen":[f"127.0.0.1:{public}",f"[::1]:{public}"],
+                "automatic_https":{"disable_redirects":True},
+                "tls_connection_policies":[{}], "routes":[fallback]}}}
+        }
+    }
+    cfg = directory / 'caddy.json'
+    cfg.write_text(json.dumps(config))
+    def cli(*args, check=True):
+        result = subprocess.run([binaries/'enclo', *args], env=env, text=True,
+                                capture_output=True, timeout=100)
+        if check and result.returncode:
+            raise RuntimeError(f'{args}: {result.stderr}')
+        return result
+    def shell(*args, check=True):
+        return cli('session','--profile',profile,'--',*args, check=check)
+    def web(*args, check=True):
+        return shell('enclo','web',*args,check=check)
+    with (directory/'caddy.log').open('w') as log:
+        proc = subprocess.Popen(['caddy','run','--config',cfg],stdout=log,stderr=log,
+                                env=dict(env,XDG_DATA_HOME=str(directory/'data'),XDG_CONFIG_HOME=str(directory/'config')))
+        try:
+            root_cert = directory/'data/caddy/pki/authorities/local/root.crt'
+            for _ in range(100):
+                if root_cert.is_file() or proc.poll() is not None:
+                    break
+                time.sleep(.05)
+            if not root_cert.is_file():
+                raise RuntimeError((directory/'caddy.log').read_text())
+            trust.write_bytes(root_cert.read_bytes())
+            cli('connections','start','--profile',profile)
+            url = f'https://app.{name}.localhost:{public}'
+            assert web('publish','app','--port',target_port,'--require-https').stdout.strip() == url
+            assert web('publish','app','--port',target_port).stdout.strip() == url
+            def http_url(site):
+                return f'http://{site}.{name}.localhost:{plain}'
+            def https_url(site):
+                return f'https://{site}.{name}.localhost:{public}'
+            def check_page(endpoint):
+                response = subprocess.check_output(['curl','--noproxy','*','--cacert',trust,'-sS',
+                                                    '--max-time','10','-w','%{http_code}',endpoint+expected_body[0]])
+                assert response.endswith(b'200') and expected_body[1] in response
+            check_page(url)
+            assert web('publish','plain','--port',target_port,'--scheme','http').stdout.strip() == http_url('plain')
+            check_page(http_url('plain'))
+            both = ['--scheme','https','--scheme','http']
+            assert web('publish','dual','--port',target_port,*both).stdout.splitlines() == [https_url('dual'), http_url('dual')]
+            for preview in (http_url('dual'),https_url('dual')):
+                check_page(preview)
+            listing = cli('web','list',name).stdout
+            assert http_url('app') not in listing and https_url('plain') not in listing
+            assert all(endpoint in listing for endpoint in [http_url('plain'),https_url('app'),http_url('dual'),https_url('dual')])
+            cli('connections','reload','--profile',profile)
+            for preview in (http_url('dual'),https_url('dual')):
+                check_page(preview)
+            web('unpublish','dual')
+            assert 'dual.' not in web('list').stdout
+            owner = """import subprocess,sys
+with subprocess.Popen(['enclo','web','serve','leased','--port','1','--scheme','http','--scheme','https'],stdout=subprocess.PIPE,text=True) as p:
+    try:
+        assert [p.stdout.readline().strip(),p.stdout.readline().strip()]==sys.argv[1:]
+        listing=subprocess.check_output(['enclo','web','list'],text=True)
+        assert all(url in listing for url in sys.argv[1:])
+    finally:
+        p.terminate()
+"""
+            shell('python3','-c',owner,http_url('leased'),https_url('leased'))
+            subprocess.run(['openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256',
+                            '-noenc','-keyout',directory/'other.key','-out',trust,'-subj','/CN=Unrelated Test Root',
+                            '-days','1'],check=True,capture_output=True)
+            for op,site in [('publish','app'),('publish','plain'),('serve','untrusted')]:
+                failed = web(op,site,'--port',target_port,*both,check=False)
+                assert failed.returncode and not failed.stdout and 'TLS' in failed.stderr, failed
+            listing = web('list').stdout
+            assert url in listing and 'untrusted' not in listing and 'leased' not in listing
+            assert http_url('plain') in listing and https_url('plain') not in listing and http_url('app') not in listing
+            for server, absent in [('preview','app'),('preview-https','plain')]:
+                routes = subprocess.check_output(['curl','--noproxy','*','-fsS',
+                        f'http://127.0.0.1:{admin}/config/apps/http/servers/{server}/routes'])
+                for site in ('untrusted','leased','dual',absent):
+                    assert f'{site}.{name}.localhost'.encode() not in routes
+        finally:
+            try:
+                cli('connections','stop','--profile',profile,check=False)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', default='localhost/enclo-ssh-test:latest')
@@ -71,7 +193,6 @@ host="default"
 [services]
 client_binary="{binaries}/enclo-container-client"
 [services.web]
-binary="{binaries}/enclo-web"
 admin="127.0.0.1:{admin}"
 server="preview"
 public_port={public}
@@ -111,10 +232,15 @@ enabled=true
             assert shell('enclo','get','--help',check=False).returncode
             shell('sh','-c','test -f "$HOME/.agents/skills/enclo-web/SKILL.md"')
             shell('sh','-c','nohup python3 -c "$1" </dev/null >/tmp/enclo-web-fixture.log 2>&1 &','fixture',APP)
+            for operation in ('publish', 'serve'):
+                rejected = web(operation,'https-only','--port','5173','--require-https',check=False)
+                assert rejected.returncode and not rejected.stdout and 'HTTPS is required' in rejected.stderr
+            assert 'https-only' not in web('list').stdout
             assert web('publish','frontend','--port','5173').stdout.strip()==url
             assert web('publish','frontend','--port','5173').stdout.strip()==url
             assert web('publish','frontend','--port','5174',check=False).returncode
             assert 'Enclo web fixture' in page(url)
+            check_https(root, binaries, env, '5173', ('/', b'Enclo web fixture'))
             def tunnel(*args, check=True):
                 return shell('enclo', 'tunnel', *args, check=check)
             host_port = str(free_port())
@@ -131,6 +257,12 @@ enabled=true
                 assert f'[::1]:{collision}' in tunnel('start','5174','--host-port',collision,check=False).stderr
                 with socket.socket() as available:
                     available.bind(('127.0.0.1', int(collision)))
+            ipv6_url = web('publish','ipv6','--port','5174').stdout.strip()
+            assert 'Enclo web fixture' in page(ipv6_url)
+            web('unpublish','ipv6')
+            closed_url = web('publish','closed','--port','5175').stdout.strip()
+            assert page(closed_url).endswith('502')
+            web('unpublish','closed')
             nested_url = url.replace('frontend.', 'x.y.')
             assert web('publish','x.y','--port','5173').stdout.strip() == nested_url
             assert 'Enclo web fixture' in page(nested_url)

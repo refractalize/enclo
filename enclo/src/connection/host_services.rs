@@ -21,6 +21,25 @@ impl ServiceConfig {
     pub fn tunnels_enabled(&self) -> bool {
         self.tunnel.as_ref().is_some_and(|t| t.enabled)
     }
+    pub fn target_helpers(&self) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
+        let client = self.client();
+        [
+            (
+                "enclo-web",
+                self.web.is_some(),
+                self.web.as_ref().and_then(|web| web.binary.as_ref()),
+            ),
+            ("enclo-tunnel", self.tunnels_enabled(), None),
+        ]
+        .into_iter()
+        .filter(|(_, enabled, _)| *enabled)
+        .filter_map(move |(name, _, configured)| {
+            let path = configured
+                .cloned()
+                .or_else(|| client.map(|p| p.with_file_name(name)))?;
+            Some((name, path))
+        })
+    }
     pub fn client(&self) -> Option<&PathBuf> {
         self.client_binary
             .as_ref()
@@ -436,20 +455,8 @@ impl HostServices {
             if profile.services.secrets.is_some() {
                 remote(profile, &format!("cd '{dir}/commands' && for cmd in get run proxy auth aws-credentials; do ln ../bin/enclo enclo-$cmd || exit 1; done"), &[]).await?;
             }
-            let tunnel_binary = binary.with_file_name("enclo-tunnel");
-            for (name, helper) in [
-                (
-                    "enclo-web",
-                    profile.services.web.as_ref().map(|web| &web.binary),
-                ),
-                (
-                    "enclo-tunnel",
-                    profile.services.tunnels_enabled().then_some(&tunnel_binary),
-                ),
-            ] {
-                if let Some(path) = helper {
-                    remote(profile, &format!("umask 077; cat > '{dir}/commands/{name}' && chmod 700 '{dir}/commands/{name}' && '{dir}/commands/{name}' --help >/dev/null"), &fs::read(path).with_context(|| format!("read target helper {}",path.display()))?).await?;
-                }
+            for (name, path) in profile.services.target_helpers() {
+                remote(profile, &format!("umask 077; cat > '{dir}/commands/{name}' && chmod 700 '{dir}/commands/{name}' && '{dir}/commands/{name}' --help >/dev/null"), &fs::read(&path).with_context(|| format!("read target helper {}",path.display()))?).await?;
             }
             remote(
                 profile,

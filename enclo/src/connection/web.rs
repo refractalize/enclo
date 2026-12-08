@@ -9,24 +9,55 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 mod caddy;
+mod tls;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Scheme {
+    #[default]
+    Http,
+    Https,
+}
+impl Scheme {
+    fn is_http(&self) -> bool {
+        *self == Self::Http
+    }
+    fn default_port(self) -> u16 {
+        if self.is_http() {
+            80
+        } else {
+            443
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub binary: PathBuf,
+    pub binary: Option<PathBuf>,
+    // Older single-listener profiles and recovery journals used scheme/public_port.
+    scheme: Option<Scheme>,
+    allow_http: Option<bool>,
+    allow_https: Option<bool>,
+    http_port: Option<NonZeroU16>,
+    https_port: Option<NonZeroU16>,
+    http_server: Option<String>,
+    https_server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_certificate: Option<PathBuf>,
     pub namespace: Option<String>,
     #[serde(default = "admin")]
     pub admin: SocketAddr,
-    pub server: String,
-    #[serde(default = "http_port")]
-    pub public_port: NonZeroU16,
+    #[serde(default = "default_server")]
+    server: String,
+    public_port: Option<NonZeroU16>,
     pub socket_directory: Option<PathBuf>,
+}
+fn default_server() -> String {
+    "enclo".into()
 }
 fn admin() -> SocketAddr {
     "127.0.0.1:2019".parse().unwrap()
-}
-fn http_port() -> NonZeroU16 {
-    NonZeroU16::new(80).unwrap()
 }
 fn label(s: &str) -> bool {
     !s.is_empty()
@@ -36,19 +67,134 @@ fn label(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
+struct Endpoint<'a> {
+    config: &'a Config,
+    scheme: Scheme,
+    server: String,
+    port: u16,
+}
+impl Endpoint<'_> {
+    fn url(&self, host: &str) -> String {
+        let scheme = if self.scheme.is_http() {
+            "http"
+        } else {
+            "https"
+        };
+        if self.port == self.scheme.default_port() {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{}", self.port)
+        }
+    }
+}
 impl Config {
+    fn allows(&self, scheme: Scheme) -> bool {
+        match scheme {
+            Scheme::Http => self
+                .allow_http
+                .unwrap_or(self.scheme.unwrap_or_default().is_http()),
+            Scheme::Https => self
+                .allow_https
+                .unwrap_or(self.scheme == Some(Scheme::Https)),
+        }
+    }
+    fn endpoint(&self, scheme: Scheme) -> Endpoint<'_> {
+        let (server, port) = match scheme {
+            Scheme::Http => (
+                self.http_server
+                    .clone()
+                    .unwrap_or_else(|| self.server.clone()),
+                self.http_port,
+            ),
+            Scheme::Https => (
+                self.https_server.clone().unwrap_or_else(|| {
+                    if self.allows(Scheme::Http) {
+                        format!("{}-https", self.server)
+                    } else {
+                        self.server.clone()
+                    }
+                }),
+                self.https_port,
+            ),
+        };
+        let legacy_port = self
+            .public_port
+            .filter(|_| scheme == self.scheme.unwrap_or_default());
+        Endpoint {
+            config: self,
+            scheme,
+            server,
+            port: port
+                .or(legacy_port)
+                .map(NonZeroU16::get)
+                .unwrap_or_else(|| scheme.default_port()),
+        }
+    }
+    fn endpoints(&self) -> impl Iterator<Item = Endpoint<'_>> {
+        [Scheme::Http, Scheme::Https]
+            .into_iter()
+            .filter(|s| self.allows(*s))
+            .map(|s| self.endpoint(s))
+    }
+    fn select(&self, requested: Vec<Scheme>, require_https: bool) -> Result<Vec<Scheme>> {
+        ensure!(
+            !require_https || requested.is_empty(),
+            "use either --scheme or --require-https"
+        );
+        let mut selected = Vec::new();
+        for scheme in requested {
+            ensure!(
+                self.allows(scheme),
+                "{scheme:?} previews are disabled on this connection"
+            );
+            if !selected.contains(&scheme) {
+                selected.push(scheme);
+            }
+        }
+        if selected.is_empty() {
+            ensure!(
+                !require_https || self.allows(Scheme::Https),
+                "HTTPS is required but disabled on this connection"
+            );
+            selected.push(if self.allows(Scheme::Https) {
+                Scheme::Https
+            } else {
+                Scheme::Http
+            });
+        }
+        Ok(selected)
+    }
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.admin.ip().is_loopback(),
             "Caddy admin must use a loopback address"
         );
         ensure!(
-            self.server
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-                && !self.server.is_empty(),
-            "invalid Caddy server name"
+            self.scheme.is_none() || (self.allow_http.is_none() && self.allow_https.is_none()),
+            "use allow_http/allow_https instead of combining them with legacy scheme"
         );
+        ensure!(
+            self.endpoints().next().is_some(),
+            "web publishing requires HTTP or HTTPS"
+        );
+        for endpoint in self.endpoints() {
+            ensure!(
+                !endpoint.server.is_empty()
+                    && endpoint
+                        .server
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+                "invalid Caddy server name"
+            );
+        }
+        if self.allows(Scheme::Http) && self.allows(Scheme::Https) {
+            let http = self.endpoint(Scheme::Http);
+            let https = self.endpoint(Scheme::Https);
+            ensure!(
+                http.port != https.port && http.server != https.server,
+                "HTTP and HTTPS require distinct Caddy servers and ports"
+            );
+        }
         if let Some(ns) = &self.namespace {
             validate_namespace(ns)?;
         }
@@ -75,12 +221,30 @@ fn validate_namespace(ns: &str) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
-    Publish { name: String, port: NonZeroU16 },
-    Serve { name: String, port: NonZeroU16 },
+    Publish {
+        name: String,
+        port: NonZeroU16,
+        #[serde(default)]
+        require_https: bool,
+        #[serde(default)]
+        schemes: Vec<Scheme>,
+    },
+    Serve {
+        name: String,
+        port: NonZeroU16,
+        #[serde(default)]
+        require_https: bool,
+        #[serde(default)]
+        schemes: Vec<Scheme>,
+    },
     List,
-    Unpublish { name: String },
+    Unpublish {
+        name: String,
+    },
 }
+pub(super) type PersistentSites = BTreeMap<String, (u16, Vec<Scheme>)>;
 struct Site {
+    schemes: Vec<Scheme>,
     port: u16,
     socket: PathBuf,
     lease: Option<u64>,
@@ -115,10 +279,12 @@ pub(super) async fn recover(runtime: &Runtime, profile: &ConnectionProfile) -> R
     };
     let old: Generation = serde_json::from_slice(&bytes).context("read previous web generation")?;
     let owner = owner(runtime)?;
-    old.config
-        .reconcile(&owner, &BTreeMap::new())
-        .await
-        .context("withdraw previous web generation from Caddy")?;
+    for endpoint in old.config.endpoints() {
+        endpoint
+            .reconcile(&owner, &BTreeMap::new())
+            .await
+            .context("withdraw previous web generation from Caddy")?;
+    }
     if let Ok(meta) = fs::symlink_metadata(runtime.socket()) {
         if meta.file_type().is_socket()
             && meta.dev() == old.master_device
@@ -192,25 +358,22 @@ struct Registry {
 }
 impl Registry {
     async fn sync(&self) -> Result<()> {
-        let sites = self
-            .sites
-            .iter()
-            .map(|(name, site)| (self.hostname(name), site.socket.as_path()))
-            .collect();
-        self.config.reconcile(&self.owner, &sites).await
+        for endpoint in self.config.endpoints() {
+            let sites = self
+                .sites
+                .iter()
+                .filter(|(_, s)| s.schemes.contains(&endpoint.scheme))
+                .map(|(name, site)| (self.hostname(name), site.socket.as_path()))
+                .collect();
+            endpoint.reconcile(&self.owner, &sites).await?;
+        }
+        Ok(())
     }
     fn hostname(&self, name: &str) -> String {
         format!("{name}.{}.localhost", self.namespace)
     }
-    fn url(&self, name: &str) -> String {
-        let host = self.hostname(name);
-        match self.config.public_port.get() {
-            80 => format!("http://{host}"),
-            p => format!("http://{host}:{p}"),
-        }
-    }
     async fn forward(&self, operation: &str, site: &Site) -> Result<()> {
-        let spec = format!("{}:127.0.0.1:{}", site.socket.display(), site.port);
+        let spec = format!("{}:localhost:{}", site.socket.display(), site.port);
         let out = tokio::time::timeout(
             Duration::from_secs(5),
             self.runtime
@@ -234,7 +397,13 @@ impl Registry {
         }
         let _ = fs::remove_file(site.socket);
     }
-    async fn add(&mut self, name: &str, port: u16, lease: Option<u64>) -> Result<()> {
+    async fn add(
+        &mut self,
+        name: &str,
+        port: u16,
+        lease: Option<u64>,
+        schemes: &[Scheme],
+    ) -> Result<()> {
         ensure!(
             name.split('.').all(label),
             "site name must contain lowercase DNS labels separated by dots"
@@ -243,46 +412,73 @@ impl Registry {
             self.hostname(name).len() <= 253,
             "published hostname must be at most 253 characters"
         );
-        if let Some(old) = self.sites.get(name) {
+        let previous = if let Some(site) = self.sites.get_mut(name) {
             ensure!(
-                lease.is_none() && old.lease.is_none() && old.port == port,
+                lease.is_none() && site.lease.is_none() && site.port == port,
                 "site name already registered"
             );
-            return self.sync().await;
-        }
-        let directory = self
-            .config
-            .socket_directory
-            .as_ref()
-            .unwrap_or(&self.runtime.dir);
-        let socket = directory.join(format!(
-            "{}{:016x}.sock",
-            upstream_prefix(&self.owner),
-            rand_core::OsRng.next_u64()
-        ));
-        ensure!(
-            socket.as_os_str().as_encoded_bytes().len() < 104
-                && !socket.to_string_lossy().contains(':'),
-            "unusable SSH stream-local socket path"
-        );
-        let site = Site {
-            port,
-            socket,
-            lease,
+            let previous = site.schemes.clone();
+            for scheme in schemes {
+                if !site.schemes.contains(scheme) {
+                    site.schemes.push(*scheme);
+                }
+            }
+            Some(previous)
+        } else {
+            let directory = self
+                .config
+                .socket_directory
+                .as_ref()
+                .unwrap_or(&self.runtime.dir);
+            let socket = directory.join(format!(
+                "{}{:016x}.sock",
+                upstream_prefix(&self.owner),
+                rand_core::OsRng.next_u64()
+            ));
+            ensure!(
+                socket.as_os_str().as_encoded_bytes().len() < 104
+                    && !socket.to_string_lossy().contains(':'),
+                "unusable SSH stream-local socket path"
+            );
+            let site = Site {
+                schemes: schemes.to_vec(),
+                port,
+                socket,
+                lease,
+            };
+            self.forward("forward", &site).await?;
+            let access = fs::set_permissions(&site.socket, fs::Permissions::from_mode(0o660));
+            if let Err(error) = access {
+                self.cancel(site).await;
+                return Err(error.into());
+            }
+            self.sites.insert(name.to_owned(), site);
+            None
         };
-        self.forward("forward", &site).await?;
-        let access = fs::set_permissions(&site.socket, fs::Permissions::from_mode(0o660));
-        self.sites.insert(name.to_owned(), site);
-        let result = async {
-            access?;
-            self.sync().await
+        let publication = async {
+            self.sync().await?;
+            if schemes.contains(&Scheme::Https) {
+                self.config
+                    .endpoint(Scheme::Https)
+                    .verify_preview(&self.hostname(name))
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
         }
         .await;
-        if result.is_err() {
-            let failed = self.sites.remove(name).unwrap();
-            self.cancel(failed).await;
+        if let Err(error) = publication {
+            if let Some(original) = previous {
+                self.sites.get_mut(name).unwrap().schemes = original;
+            } else {
+                let failed = self.sites.remove(name).unwrap();
+                self.cancel(failed).await;
+            }
+            self.sync()
+                .await
+                .with_context(|| format!("failed to roll back publication after {error:#}"))?;
+            return Err(error);
         }
-        result
+        Ok(())
     }
     async fn remove(&mut self, name: &str) -> Result<()> {
         let site = self.sites.remove(name).context("unknown site")?;
@@ -291,34 +487,44 @@ impl Registry {
     }
     async fn handle(&mut self, req: Request) -> Result<(String, Option<(String, u64)>)> {
         ensure!(!self.closed, "web services stopped");
+        let leased = matches!(&req, Request::Serve { .. });
         match req {
-            Request::List => Ok((
-                self.sites
-                    .iter()
-                    .map(|(n, s)| {
-                        format!(
-                            "{n}\t{}\t{}\t{}",
-                            s.port,
-                            if s.lease.is_some() {
-                                "leased"
-                            } else {
-                                "persistent"
-                            },
-                            self.url(n)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                None,
-            )),
-            Request::Publish { name, port } => {
-                self.add(&name, port.get(), None).await?;
-                Ok((self.url(&name), None))
+            Request::List => {
+                let mut rows = Vec::new();
+                for (name, site) in &self.sites {
+                    let lifetime = if site.lease.is_some() {
+                        "leased"
+                    } else {
+                        "persistent"
+                    };
+                    for scheme in &site.schemes {
+                        let url = self.config.endpoint(*scheme).url(&self.hostname(name));
+                        rows.push(format!("{name}\t{}\t{lifetime}\t{url}", site.port));
+                    }
+                }
+                Ok((rows.join("\n"), None))
             }
-            Request::Serve { name, port } => {
-                let id = rand_core::OsRng.next_u64();
-                self.add(&name, port.get(), Some(id)).await?;
-                Ok((self.url(&name), Some((name, id))))
+            Request::Publish {
+                name,
+                port,
+                require_https,
+                schemes,
+            }
+            | Request::Serve {
+                name,
+                port,
+                require_https,
+                schemes,
+            } => {
+                let schemes = self.config.select(schemes, require_https)?;
+                let lease = leased.then(|| rand_core::OsRng.next_u64());
+                self.add(&name, port.get(), lease, &schemes).await?;
+                let urls = schemes
+                    .iter()
+                    .map(|s| self.config.endpoint(*s).url(&self.hostname(&name)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok((urls, lease.map(|id| (name, id))))
             }
             Request::Unpublish { name } => {
                 ensure!(
@@ -384,7 +590,7 @@ impl Service {
         runtime: &Runtime,
         target: &str,
         master_pid: u32,
-        persistent: &BTreeMap<String, u16>,
+        persistent: &PersistentSites,
     ) -> Result<Self> {
         let default = runtime
             .dir
@@ -456,8 +662,13 @@ impl Service {
             }
         });
         let service = Self { reg, task };
-        for (name, port) in persistent {
-            let result = service.reg.lock().await.add(name, *port, None).await;
+        for (name, (port, schemes)) in persistent {
+            let result = service
+                .reg
+                .lock()
+                .await
+                .add(name, *port, None, schemes)
+                .await;
             if let Err(error) = result {
                 service.stop().await;
                 return Err(error);
@@ -465,14 +676,14 @@ impl Service {
         }
         Ok(service)
     }
-    pub(super) async fn stop(self) -> (BTreeMap<String, u16>, bool) {
+    pub(super) async fn stop(self) -> (PersistentSites, bool) {
         let mut reg = self.reg.lock().await;
         reg.closed = true;
         self.task.abort();
         let mut persistent = BTreeMap::new();
         for (name, site) in std::mem::take(&mut reg.sites) {
             if site.lease.is_none() {
-                persistent.insert(name, site.port);
+                persistent.insert(name, (site.port, site.schemes.clone()));
             }
             reg.cancel(site).await;
         }
@@ -485,5 +696,63 @@ impl Service {
         };
         let _ = fs::remove_file(reg.runtime.dir.join("web-control"));
         (persistent, withdrawn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scheme_policy_and_request_order() {
+        use Scheme::{Http, Https};
+        for (settings, default, http, https) in [
+            ("", Http, true, false),
+            ("allow_https=true", Https, true, true),
+            ("allow_http=false\nallow_https=true", Https, false, true),
+            ("scheme='https'", Https, false, true),
+        ] {
+            let config: Config = toml::from_str(settings).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.select(vec![], false).unwrap(), [default]);
+            assert_eq!(config.select(vec![Http], false).is_ok(), http);
+            assert_eq!(config.select(vec![], true).is_ok(), https);
+            assert_eq!(
+                config.select(vec![Https, Http], false).is_ok(),
+                http && https
+            );
+        }
+        let both: Config = toml::from_str("allow_https=true").unwrap();
+        assert_eq!(
+            both.select(vec![Https, Http, Https], false).unwrap(),
+            [Https, Http]
+        );
+        for invalid in [
+            "allow_http=false",
+            "allow_https=true\nhttp_port=443",
+            "allow_https=true\nhttps_server='enclo'",
+        ] {
+            assert!(toml::from_str::<Config>(invalid)
+                .unwrap()
+                .validate()
+                .is_err());
+        }
+    }
+    #[test]
+    fn canonical_preview_urls() {
+        for (settings, expected) in [
+            ("", "http://app.localhost"),
+            ("scheme='https'", "https://app.localhost"),
+            ("scheme='https'\npublic_port=80", "https://app.localhost:80"),
+            ("scheme='http'\npublic_port=443", "http://app.localhost:443"),
+            ("scheme='https'\npublic_port=443", "https://app.localhost"),
+        ] {
+            let config: Config = toml::from_str(&format!("server='test'\n{settings}")).unwrap();
+            assert_eq!(
+                config
+                    .endpoint(config.select(vec![], false).unwrap()[0])
+                    .url("app.localhost"),
+                expected
+            );
+        }
     }
 }

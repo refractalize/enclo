@@ -7,6 +7,15 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 
 impl Config {
+    pub(in crate::connection) async fn preflight(&self) -> Result<()> {
+        for endpoint in self.endpoints() {
+            endpoint.listeners().await?;
+            endpoint.routes().await?;
+        }
+        Ok(())
+    }
+}
+impl Endpoint<'_> {
     async fn request(
         &self,
         suffix: &str,
@@ -15,7 +24,7 @@ impl Config {
         let path = format!("/config/apps/http/servers/{}{suffix}", self.server);
         let mut req = Request::builder()
             .uri(&path)
-            .header(header::HOST, self.admin.to_string());
+            .header(header::HOST, self.config.admin.to_string());
         let body = if let Some((etag, routes)) = update {
             req = req
                 .method("PATCH")
@@ -27,7 +36,7 @@ impl Config {
         };
         let request = req.body(Full::new(Bytes::from(body)))?;
         tokio::time::timeout(Duration::from_secs(5), async {
-            let socket = tokio::net::TcpStream::connect(self.admin).await?;
+            let socket = tokio::net::TcpStream::connect(self.config.admin).await?;
             let (mut client, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
             tokio::spawn(connection);
@@ -48,7 +57,7 @@ impl Config {
         })
         .await
         .context("Caddy admin request timed out")?
-        .with_context(|| format!("Caddy admin {}{path}", self.admin))
+        .with_context(|| format!("Caddy admin {}{path}", self.config.admin))
     }
 
     async fn routes(&self) -> Result<(String, Vec<Value>)> {
@@ -56,7 +65,7 @@ impl Config {
         ensure!(
             status == 200 && !etag.is_empty(),
             "Caddy admin {}: cannot read versioned routes for server {} (HTTP {status})",
-            self.admin,
+            self.config.admin,
             self.server
         );
         Ok((
@@ -66,28 +75,34 @@ impl Config {
         ))
     }
 
-    pub(in crate::connection) async fn preflight(&self) -> Result<()> {
+    pub(super) async fn listeners(&self) -> Result<Vec<SocketAddr>> {
         let (status, _, body) = self.request("/listen", None).await?;
         ensure!(
             status.is_success(),
             "Caddy admin {}: cannot read listener for server {} (HTTP {status})",
-            self.admin,
+            self.config.admin,
             self.server
         );
         let listeners: Vec<String> = serde_json::from_slice(&body)?;
-        ensure!(
-            !listeners.is_empty()
-                && listeners.iter().all(|addr| addr
-                    .strip_prefix("tcp/")
+        let addresses = listeners
+            .iter()
+            .map(|addr| {
+                addr.strip_prefix("tcp/")
                     .unwrap_or(addr)
                     .parse::<SocketAddr>()
-                    .is_ok_and(|s| s.ip().is_loopback() && s.port() == self.public_port.get())),
+                    .context("Caddy must listen on explicit loopback addresses")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            !addresses.is_empty()
+                && addresses
+                    .iter()
+                    .all(|s| s.ip().is_loopback() && s.port() == self.port),
             "Caddy server {} must listen only on explicit loopback addresses on port {}",
             self.server,
-            self.public_port
+            self.port
         );
-        self.routes().await?;
-        Ok(())
+        Ok(addresses)
     }
 
     /// Replace this owner's exact-host routes while preserving concurrent changes.
@@ -100,7 +115,7 @@ impl Config {
             .iter()
             .map(|(hostname, socket)| {
                 json!({
-                    "@id": format!("{owner}{hostname}"),
+                    "@id": format!("{owner}{hostname}:{}", self.port),
                     "match": [{"host":[hostname]}],
                     "handle": [{
                         "handler":"reverse_proxy",

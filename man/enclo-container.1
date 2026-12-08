@@ -22,10 +22,14 @@ Select an active connection for the target user. This option takes precedence ov
 Without a selector the client automatically selects the only active connection.
 .SH COMMANDS
 .SS web
-.B enclo web publish NAME \-\-port PORT
+.B enclo web publish NAME \-\-port PORT [\-\-scheme http|https]...
 registers a persistent website and prints its URL.
-.B enclo web serve NAME \-\-port PORT
+.B enclo web serve NAME \-\-port PORT [\-\-scheme http|https]...
 holds the registration until the command exits or the connection closes.
+Host settings allow_http (default true) and allow_https (default false) select available schemes.
+With neither flag on the command line the client prefers HTTPS when available.
+Repeat \-\-scheme to receive one URL per scheme, in request order.
+The legacy \-\-require-https flag requests HTTPS alone.
 .B enclo web list
 shows active sites.
 .B enclo web unpublish NAME

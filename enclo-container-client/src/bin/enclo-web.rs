@@ -18,12 +18,28 @@ enum Action {
         name: String,
         #[arg(long)]
         port: NonZeroU16,
+        /// Select http or https; repeat to publish both (defaults to HTTPS when enabled)
+        #[arg(long="scheme", value_parser=["http","https"], conflicts_with="require_https")]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        schemes: Vec<String>,
+        /// Require a verified HTTPS preview on this connection
+        #[arg(long)]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        require_https: bool,
     },
     /// Register a site while this command is running
     Serve {
         name: String,
         #[arg(long)]
         port: NonZeroU16,
+        /// Select http or https; repeat to publish both (defaults to HTTPS when enabled)
+        #[arg(long="scheme", value_parser=["http","https"], conflicts_with="require_https")]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        schemes: Vec<String>,
+        /// Require a verified HTTPS preview on this connection
+        #[arg(long)]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        require_https: bool,
     },
     /// Show registered sites, ports, lifetimes and URLs
     List,

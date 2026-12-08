@@ -94,33 +94,32 @@ impl ConnectionProfile {
                     .context("resolve secrets service configuration/client")?;
             }
         }
-        for file in profile
-            .services
-            .client_binary
-            .iter_mut()
-            .chain(profile.services.web.iter_mut().map(|web| &mut web.binary))
-        {
+        for file in profile.services.client_binary.iter_mut().chain(
+            profile
+                .services
+                .web
+                .iter_mut()
+                .flat_map(|web| web.binary.iter_mut().chain(web.ca_certificate.iter_mut())),
+        ) {
             if file.is_relative() {
                 *file = path.parent().unwrap_or(Path::new(".")).join(&*file);
             }
             *file = file
                 .canonicalize()
-                .context("resolve target client executable")?;
+                .with_context(|| format!("resolve connection service file {}", file.display()))?;
         }
         profile.validate()?;
         Ok(profile)
     }
 
     fn validate(&self) -> Result<()> {
+        for (name, path) in self.services.target_helpers() {
+            ensure!(path.is_file(), "missing {name} at {}", path.display());
+        }
         if self.services.tunnels_enabled() {
-            let client = self
-                .services
-                .client()
-                .context("tunnels require a configured target client")?;
             ensure!(
-                client.with_file_name("enclo-tunnel").is_file(),
-                "missing enclo-tunnel beside {}",
-                client.display()
+                self.services.client().is_some(),
+                "tunnels require a configured target client"
             );
         }
         if let Some(web) = &self.services.web {
@@ -382,7 +381,7 @@ pub struct SshServices {
     web: Option<web::Service>,
     tunnel: Option<tunnel::Service>,
     persistent_tunnels: BTreeMap<u16, u16>,
-    persistent_sites: BTreeMap<String, u16>,
+    persistent_sites: web::PersistentSites,
     source_revision: Option<String>,
     desktop: Option<crate::desktop::Desktop>,
 }
