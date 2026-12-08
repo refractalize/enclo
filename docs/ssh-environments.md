@@ -2,7 +2,7 @@
 
 This is the guide to the SSH machine backend. Legacy module/daemon commands have
 been removed; see [migration instructions](migrate-ssh-profiles.md).
-`host start/status/list/stop/restart/remove/recreate/volume-init/home-init` use local Podman directly;
+`host start/status/list/stop/restart/remove/recreate/rename/volume-init/home-init` use local Podman directly;
 `connections` and `session` use OpenSSH. None of these new paths require host
 D-Bus, host systemd, or an installed enclo daemon for orchestration. Optional
 desktop services use a host compositor/session bus, and Podman uses its configured
@@ -223,6 +223,43 @@ before removing the old container. This protects against invalid config and a
 missing image, but is not a rollback mechanism: if the replacement fails later
 (e.g. invalid device/mount or failed SSH provisioning), the old writable layer has
 already been discarded. The replacement is left available for inspection.
+
+### Renaming a host
+
+The Podman container, instance volumes, persistent state and profile are all
+keyed by the host profile name, so renaming `hosts/NAME.toml` by hand starts an
+empty machine with a new SSH identity. Use `host rename` instead:
+
+```sh
+./target/debug/enclo host stop default
+./target/debug/enclo host rename default forbes
+./target/debug/enclo host start forbes
+# After checking the new host, remove the original volumes it printed:
+podman volume rm enclo-home-...-default ...
+```
+
+Rename refuses a running host, an existing destination profile, state directory,
+container or volume. It then removes the stopped container (discarding its
+writable layer, as `recreate` does), copies every volume labelled for the host,
+whether or not it is still configured, to the new name with `podman volume
+export`/`import`, moves the persistent state directory (SSH identity and export
+trust), renames the profile, and updates `[target] host` in connection profiles
+that named the old host. Volume contents, ownership and initialization
+checkpoints are preserved, so initialization scripts do not run again.
+
+If the profiles are managed elsewhere, such as symlinks from a dotfiles or
+home-manager configuration, rename the host there first so `hosts/NEW.toml`
+exists: rename then uses it and leaves both profile files alone (warning if the
+old one remains). Symlinked connection profiles are never rewritten; rename
+lists those still naming the old host so their source can be updated. If a copy
+fails, the copies made so far are deleted and the profile and state are left
+unchanged, so the command can be retried. The original volumes are never
+deleted.
+
+The new container gets a new default hostname (`enclo-<machine>-NEW`) unless
+`[container] hostname` is set, and web publishing namespaces follow it. An
+`~/.ssh/config` entry written by `host export --add` keeps its old alias; rerun
+`host export NEW --add` and remove the old block.
 
 Services supervisors remain separately controlled. Stop them before recreation,
 or reload an unhealthy supervisor afterward to connect to the new instance.
@@ -956,7 +993,8 @@ connection services, without their secret or proxy environment. Each volume's
 `.enclo-init/central` records successful completion. Both contents and checkpoints
 survive stop, remove and recreate; removing a container never deletes its instance
 volumes. Changing the configuration directory, host name, or logical volume name
-selects different storage.
+selects different storage; use `host rename` (below) to keep a host's volumes
+under a new name.
 
 Editing an initialization script does not require recreation or automatically
 rerun it. Apply it explicitly with:

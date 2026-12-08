@@ -8,6 +8,7 @@ The host CLI uses the SSH backend exclusively. Run `enclo --help` or a subcomman
 | --- | --- |
 | `host start/status/list/stop/restart` | Manage local Podman hosts |
 | `host remove/recreate` | Explicitly discard or replace a container writable layer |
+| `host rename OLD NEW` | Rename a stopped host, copying its volumes and moving its identity |
 | `host init/home-init/volume-init` | Initialize instances and persistent volumes |
 | `host export` | Export SSH configuration |
 | `connections start/run/status/list/stop/restart/reload` | Manage connection supervisors |

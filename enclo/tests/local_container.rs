@@ -42,16 +42,31 @@ def volume_data(name):
     return root/('data-'+name)
 p = root/'machine.json'
 v = json.loads(p.read_text()) if p.exists() else None
-if a[:2] == ['container','exists']: sys.exit(0 if v else 1)
+if a[:2] == ['container','exists']: sys.exit(0 if v and v.get('Name',a[2])==a[2] else 1)
 if a[:2] == ['image','inspect']:
     if a[2] == 'missing:latest': sys.exit(125)
     print('{}')
+elif a[:2] == ['volume','ls']:
+    scope=a[a.index('--filter')+1].split('=',2)[2]
+    found=[json.loads(f.read_text()) for f in root.glob('volume*.json')]
+    print(json.dumps([d for d in found if d['Labels'].get('io.enclo.scope')==scope]))
+elif a[:2] == ['volume','export']:
+    import tarfile
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as t: t.add(volume_data(a[2]), arcname='.')
+elif a[:2] == ['volume','import']:
+    import tarfile
+    assert a[3] == '-' and volume_file(a[2]).exists()
+    if (root/'fail-import').exists(): sys.stdin.buffer.read(); sys.exit(3)
+    with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as t: t.extractall(volume_data(a[2]))
+elif a[:2] == ['volume','rm']:
+    import shutil
+    volume_file(a[2]).unlink(); shutil.rmtree(volume_data(a[2]), ignore_errors=True)
 elif a[0] == 'volume':
     vp=volume_file(a[-1])
     if a[1]=='exists': sys.exit(0 if vp.exists() else 1)
     if a[1]=='create':
         labels=dict(a[i+1].split('=',1) for i,x in enumerate(a) if x=='--label')
-        vp.write_text(json.dumps({'Labels':labels})); print(a[-1])
+        vp.write_text(json.dumps({'Name':a[-1],'Labels':labels})); print(a[-1])
     elif a[1]=='inspect': print('['+vp.read_text()+']')
 elif a[0]=='run' and '--rm' in a:
     assert '--network=none' in a
@@ -78,7 +93,7 @@ elif a[0] == 'run':
     counter = root/'count'
     count = int(counter.read_text())+1 if counter.exists() else 1
     counter.write_text(str(count))
-    v = {'Id':format(0xabc122+count,'x'), 'State':{'Running':True}, 'Config':{'Labels':labels}, 'Mounts':[{'Source':mount,'Destination':'/run/enclo-ssh'}], 'NetworkSettings':{'Ports':{'22/tcp':[{'HostIp':'127.0.0.1','HostPort':published_port}]}}}
+    v = {'Name':a[a.index('--name')+1], 'Id':format(0xabc122+count,'x'), 'State':{'Running':True}, 'Config':{'Labels':labels}, 'Mounts':[{'Source':mount,'Destination':'/run/enclo-ssh'}], 'NetworkSettings':{'Ports':{'22/tcp':[{'HostIp':'127.0.0.1','HostPort':published_port}]}}}
     v['HostConfig'] = {'PidsLimit': next((int(x.split('=')[1]) for x in a if x.startswith('--pids-limit=')), 2048)}
     if 'io.enclo.home' in labels:
         home=json.loads(labels['io.enclo.home'])
@@ -1629,4 +1644,175 @@ fn overview_times_out_podman_without_losing_other_sections() {
     assert_eq!(status["errors"][0], "hosts: Podman query timed out");
     assert_eq!(status["services"], serde_json::json!([]));
     assert_eq!(status["sessions"], serde_json::json!([]));
+}
+
+#[test]
+fn rename_copies_volumes_moves_identity_and_retargets_connections() {
+    let f = Fixture::new();
+    let config = r#"
+[container]
+image = "fixture:latest"
+[ssh]
+user = "dev"
+[[instance_volumes]]
+name = "home"
+target = { home = true }
+[instance_volumes.init]
+command = "echo home >> count"
+[[instance_volumes]]
+name = "workspace"
+target = { path = "/workspace" }
+[instance_volumes.init]
+command = "echo workspace >> count"
+"#;
+    fs::write(f.dir.join("config/hosts/dev.toml"), config).unwrap();
+    fs::write(
+        f.dir.join("config/connections/work.toml"),
+        "# keep me\n[target]\nhost = \"dev\" # inline\n",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("config/connections/other.toml"),
+        "[target]\nhost='elsewhere'\n",
+    )
+    .unwrap();
+    let first = f.ok(&["host", "start", "dev"]);
+    let old: Vec<String> = first["instance_volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["volume"].as_str().unwrap().to_owned())
+        .collect();
+    fs::write(f.dir.join("home/notes"), "keep").unwrap();
+    let key = fs::read(f.state().join("client_ed25519")).unwrap();
+
+    // A running host is never renamed, and nothing is changed.
+    let running = f.run(&["host", "rename", "dev", "forbes"]);
+    assert!(!running.status.success());
+    let stderr = String::from_utf8_lossy(&running.stderr);
+    assert!(stderr.contains("stop it first"), "{stderr}");
+    assert!(f.dir.join("config/hosts/dev.toml").exists());
+
+    f.ok(&["host", "stop", "dev"]);
+    // A failed copy leaves no partial volumes and the old host can be retried.
+    fs::write(f.dir.join("fail-import"), "").unwrap();
+    assert!(!f.run(&["host", "rename", "dev", "forbes"]).status.success());
+    assert!(fs::read_dir(&f.dir).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains("forbes")));
+    assert!(f.dir.join("config/hosts/dev.toml").exists());
+    fs::remove_file(f.dir.join("fail-import")).unwrap();
+
+    let report = f.ok(&["host", "rename", "dev", "forbes"]);
+    assert_eq!(report["volumes"].as_array().unwrap().len(), 2);
+    assert!(!f.dir.join("config/hosts/dev.toml").exists());
+    assert_eq!(
+        fs::read_to_string(f.dir.join("config/hosts/forbes.toml")).unwrap(),
+        config
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir.join("config/connections/work.toml")).unwrap(),
+        "# keep me\n[target]\nhost = \"forbes\" # inline\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir.join("config/connections/other.toml")).unwrap(),
+        "[target]\nhost='elsewhere'\n"
+    );
+    let new_state = f.state().parent().unwrap().join("forbes");
+    assert!(!f.state().exists());
+    assert_eq!(fs::read(new_state.join("client_ed25519")).unwrap(), key);
+    // Originals are retained.
+    assert!(f.dir.join("volume.json").exists());
+    assert!(f.dir.join(format!("volume-{}.json", old[1])).exists());
+    assert_eq!(
+        fs::read_to_string(f.dir.join("home/notes")).unwrap(),
+        "keep"
+    );
+
+    let started = f.ok(&["host", "start", "forbes"]);
+    let new: Vec<&str> = started["instance_volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["volume"].as_str().unwrap())
+        .collect();
+    assert!(new[0].ends_with("-forbes"));
+    assert!(new[1].ends_with("-6-forbes-workspace"));
+    for (volume, report) in new.iter().zip(report["volumes"].as_array().unwrap()) {
+        assert_eq!(report["to"], *volume);
+    }
+    // Data and initialization checkpoints travel with the volumes.
+    let home = f.dir.join(format!("data-{}", new[0]));
+    assert_eq!(fs::read_to_string(home.join("notes")).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(home.join("count")).unwrap(), "home\n");
+    assert_eq!(
+        fs::read_to_string(f.dir.join(format!("data-{}/count", new[1]))).unwrap(),
+        "workspace\n"
+    );
+    assert_eq!(fs::read(new_state.join("client_ed25519")).unwrap(), key);
+    // Renaming onto an existing host profile is refused.
+    fs::write(f.dir.join("config/hosts/dev.toml"), config).unwrap();
+    f.ok(&["host", "stop", "forbes"]);
+    let taken = f.run(&["host", "rename", "forbes", "dev"]);
+    assert!(String::from_utf8_lossy(&taken.stderr).contains("already exists"));
+}
+
+#[test]
+fn rename_leaves_externally_managed_profiles_alone() {
+    let f = Fixture::new();
+    let config = "[container]\nimage='fixture:latest'\n[ssh]\nuser='dev'\n[home]\nenabled=true\n";
+    let source = f.dir.join("dotfiles");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("dev.toml"), config).unwrap();
+    fs::write(source.join("work.toml"), "[target]\nhost='dev'\n").unwrap();
+    fs::remove_file(f.dir.join("config/hosts/dev.toml")).unwrap();
+    fs::remove_file(f.dir.join("config/connections/work.toml")).unwrap();
+    std::os::unix::fs::symlink(source.join("dev.toml"), f.dir.join("config/hosts/dev.toml"))
+        .unwrap();
+    std::os::unix::fs::symlink(
+        source.join("work.toml"),
+        f.dir.join("config/connections/work.toml"),
+    )
+    .unwrap();
+    f.ok(&["host", "start", "dev"]);
+    fs::write(f.dir.join("home/notes"), "keep").unwrap();
+    f.ok(&["host", "stop", "dev"]);
+    // The dotfiles source was renamed first: the new profile already exists.
+    fs::write(source.join("forbes.toml"), config).unwrap();
+    std::os::unix::fs::symlink(
+        source.join("forbes.toml"),
+        f.dir.join("config/hosts/forbes.toml"),
+    )
+    .unwrap();
+    fs::remove_file(f.dir.join("config/hosts/dev.toml")).unwrap();
+    let result = f.run(&["host", "rename", "dev", "forbes"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["profile_moved"], false);
+    assert_eq!(report["connections"], serde_json::json!([]));
+    assert_eq!(report["unchanged_connections"].as_array().unwrap().len(), 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("still targets host 'dev'"));
+    assert_eq!(
+        fs::read_to_string(source.join("work.toml")).unwrap(),
+        "[target]\nhost='dev'\n"
+    );
+    assert!(
+        fs::symlink_metadata(f.dir.join("config/connections/work.toml"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let started = f.ok(&["host", "start", "forbes"]);
+    let home = started["home"]["volume"].as_str().unwrap();
+    assert!(home.ends_with("-forbes"));
+    assert_eq!(
+        fs::read_to_string(f.dir.join(format!("data-{home}/notes"))).unwrap(),
+        "keep"
+    );
 }

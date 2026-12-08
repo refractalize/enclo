@@ -211,7 +211,10 @@ pub(super) fn recorded_volumes(value: &serde_json::Value) -> Result<Vec<Instance
 
 impl LocalContainer {
     fn instance_volume_name(&self, item: &InstanceVolume) -> String {
-        if item.legacy_home() {
+        self.volume_name(item.legacy_home(), &item.name)
+    }
+    pub(super) fn volume_name(&self, legacy_home: bool, volume: &str) -> String {
+        if legacy_home {
             format!("enclo-home-{}-{}", &self.scope[..12], self.name)
         } else {
             // Length-prefix the host name to avoid ambiguous host/volume pairs.
@@ -220,7 +223,7 @@ impl LocalContainer {
                 &self.scope[..12],
                 self.name.len(),
                 self.name,
-                item.name
+                volume
             )
         }
     }
