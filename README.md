@@ -88,8 +88,10 @@ The scripts also work without mise: `bash scripts/build.sh` and
 Build separately with `mise run build` before running them.
 
 On macOS, the build script also compiles the Swift approval helper and uses Podman
-to build Linux container helpers, staging them in `target/release/linux`. The
-installer copies these prebuilt artifacts. Native macOS
+to build Linux container helpers, staging them in `target/release/targets/TRIPLE`.
+The installer copies these prebuilt artifacts: `enclo` to `~/.local/bin`, host
+helpers to `~/.local/libexec/enclo`, and target builds to
+`~/.local/share/enclo/targets`. Native macOS
 artifacts must be built in a macOS build environment.
 
 On macOS, local hosts run in a rootless `podman machine` VM; GPU and desktop

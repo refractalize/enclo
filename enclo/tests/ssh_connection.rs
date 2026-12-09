@@ -557,7 +557,7 @@ type = "bearer"
 secret = "PROXY_ONLY"
 "#;
     fs::write(f.root.join("secrets.toml"), policy).unwrap();
-    let profile = format!("[target]\nssh='fixture'\nconfig='ssh_config'\n[services.secrets]\nconfig='secrets.toml'\nclient_binary='{}'\nremote_proxy_port={port}\n", client.display());
+    let profile = format!("[target]\nssh='fixture'\nconfig='ssh_config'\n[services.secrets]\nconfig='secrets.toml'\nremote_proxy_port={port}\n");
     fs::write(f.root.join("profile.toml"), &profile).unwrap();
     // Relative runtime roots must still work when the credential process uses
     // the policy directory as its working directory.

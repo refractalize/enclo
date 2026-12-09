@@ -2,7 +2,7 @@
 
 Inside the container, the `enclo` binary is the `enclo-container-client`. It provides commands for fetching secrets and running commands with secrets or proxy settings injected as environment variables.
 
-When a connection profile sets `services.client_binary` or `services.secrets.client_binary`, starting services installs that binary at `~/.local/bin/enclo` on the SSH target.
+Starting services for a connection that uses the target client (secrets, web publishing, tunnels, agent skills or shims) installs it at `~/.local/bin/enclo` on the SSH target. The client is the installed build for the host's architecture.
 
 The client selects the only active connection automatically. If several connections are active for the same target user, select one with `enclo --connection NAME COMMAND` or set `ENCLO_CONNECTION`. The command-line option takes precedence.
 
@@ -150,6 +150,9 @@ eval "$(enclo proxy --env)"
 # Make a tool use the proxy without running it via enclo
 HTTP_PROXY="$ENCLO_PROXY" HTTPS_PROXY="$ENCLO_PROXY" some-tool
 ```
+
+Programs listed in a connection's `[services.shims]` run this way whenever they
+are called by name. See [program shims](ssh-environments.md#program-shims).
 
 ---
 

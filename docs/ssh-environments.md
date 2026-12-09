@@ -351,9 +351,9 @@ host = "dev" # or ssh = "my-server"
 config = "../secrets/development.toml"
 remote_proxy_port = 18080
 proxy_mode = "explicit" # default; use "implicit" for HTTP(S)_PROXY variables
-# Optional: upload a client executable built for the target's architecture/libc.
-# Relative paths are resolved against this connection profile.
-client_binary = "/absolute/path/to/target/debug/enclo-container-client"
+# Optional: programs that run through the proxy when called by name on the target.
+[services.shims]
+programs = ["gh"]
 ```
 
 The secrets configuration uses the existing schema and keeps the same backend
@@ -376,12 +376,19 @@ cargo build -p enclo -p enclo-secrets -p enclo-container-client --offline
 ./target/debug/enclo connections stop work
 ```
 
-The host `enclo-secrets` binary is resolved beside the running enclo binary, then
-on PATH. Credential backends must be available on PATH; their working directory
-is the secrets policy directory. If `client_binary` is
-omitted, use an already installed container client supporting
-`ENCLO_SECRETS_SOCKET`, or pass that variable with `--socket` to an older client.
-Enclo does not infer that a host binary is compatible with an arbitrary SSH target.
+The host `enclo-secrets` binary is resolved in the installation's
+`libexec/enclo` directory, then beside the running enclo binary (a build tree),
+then on PATH. Credential backends and the macOS approval dialog are resolved
+beside `enclo-secrets`, then on PATH; their working directory is the secrets
+policy directory.
+
+Secrets, web publishing, tunnels, agent skills and shims use the target client:
+the installed build in `share/enclo/targets/TRIPLE` for this machine's
+architecture (a static musl build, or on Linux also the native gnu build), or in
+a build tree the `enclo-container-client` beside `enclo`. It is not configurable,
+so targets must share this machine's architecture, as local containers do;
+startup checks that the uploaded client runs there. Without an installed client,
+secrets still reach `enclo session` shells through `ENCLO_SECRETS_SOCKET`.
 
 Startup validates the policy and CA, starts the host service, and establishes SSH
 remote forwards. The host HTTP listener binds an allocated `127.0.0.1` port,
@@ -401,11 +408,35 @@ Sessions source that generation's private environment file. It supplies:
   `AWS_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS`.
 - `$HOME/.local/bin` on PATH and `ENCLO_CONNECTION` when the client is uploaded.
 
-With `client_binary` configured, service startup installs the target-compatible
-client at `~/.local/bin/enclo` for both containers and remote machines. Private
+With a target client, service startup installs it at `~/.local/bin/enclo` for both containers and remote machines. Private
 settings are published at `~/.local/state/enclo/connections/NAME/active.json`.
 Ordinary SSH sessions can invoke `~/.local/bin/enclo get SECRET` directly; no
-shell startup files are modified. Add `~/.local/bin` to your shell PATH if needed.
+shell startup files are modified. Local SSH containers start sshd with
+`~/.local/bin` first on PATH for every session, including non-interactive SSH
+commands; on other targets add `~/.local/bin` to your shell PATH if needed.
+
+### Program shims
+
+`[services.shims] programs` lists programs that should use the proxy whenever
+they are called by name on the target, so tools that run them themselves
+(editors, agents) work without `enclo proxy`. Shims require the secrets proxy and
+a target client. The client also installs itself as
+`~/.local/libexec/enclo/enclo-proxy-shim`, and each listed program gets a link
+`~/.local/bin/NAME -> ../libexec/enclo/enclo-proxy-shim`. The shim takes the
+program name from the link it was run through, finds the next `NAME` on PATH,
+and runs it with the connection's proxy and CA settings.
+
+Links follow the programs that published connections list: reload without a
+program, or stop the last connection listing it, and its link is removed. Only
+links to the shim are managed; a program you installed in `~/.local/bin` under
+the same name is never replaced. A program the selected connection does not
+list, or any program while the connection's services are unavailable, runs
+unchanged (the latter with a warning).
+
+`gh` gets one addition: when it has no login of its own (`GH_TOKEN`,
+`GITHUB_TOKEN` or `hosts.yml`), it is given a placeholder token for the proxy's
+GitHub rule to replace.
+
 The client selects the only active connection automatically. For multiple
 connections to the same remote user, use `--connection NAME` or
 `ENCLO_CONNECTION`; the command-line option takes precedence. Connection names
@@ -427,7 +458,7 @@ enabled = true
 agents = ["agents", "claude"] # default destinations when enabled
 ```
 
-This requires `[services.secrets].client_binary`, built from a version supporting
+This requires a target client (see above) built from a version supporting
 skill installation. It works for both containers and ordinary SSH hosts. The
 names select directories in the target user's home, not installed executables:
 
@@ -907,11 +938,10 @@ in host profiles. Systemd mode and nested Podman run in the machine's Linux kern
 as they do on Linux.
 
 **Container helpers.** `mise run build` on macOS builds the Linux helpers
-(`enclo-container-client`, `enclo-web`, `enclo-aws-credentials`) in a Podman
-container for the machine's architecture, and `mise run install` installs them in
-`~/.local/bin/linux/`. Point `client_binary` at the Linux build with an absolute
-path, for example `/Users/me/.local/bin/linux/enclo-container-client`. For an
-external machine with a different architecture, build the helpers there.
+(`enclo-container-client`, `enclo-web`, `enclo-tunnel`, `enclo-aws-credentials`)
+in a Podman container for the machine's architecture, and `mise run install`
+installs them in `~/.local/share/enclo/targets/TRIPLE/`, for example
+`aarch64-unknown-linux-musl`, where connections find them.
 
 **Secrets and logging.** The `keychain` store reads the macOS Keychain, and
 approvals use the native `enclo-secret-approve-macos` dialog. Diagnostics go to

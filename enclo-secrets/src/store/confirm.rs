@@ -172,7 +172,7 @@ async fn run_pinentry(app_name: &str, names: &[String]) -> bool {
     let app_name = app_name.to_string();
     let names = names.to_vec();
     tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("enclo-secret-approve-macos");
+        let mut cmd = std::process::Command::new(super::helper("enclo-secret-approve-macos"));
         cmd.arg(&app_name);
         for name in &names {
             cmd.arg(name);

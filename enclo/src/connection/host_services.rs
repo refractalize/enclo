@@ -8,14 +8,46 @@ use tokio::io::AsyncWriteExt;
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub secrets: Option<SecretsConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_binary: Option<PathBuf>,
+    /// The target client: the installed build for this machine's architecture,
+    /// resolved when the profile is loaded, never read from the profile.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub client: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<web::Config>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<tunnel::Config>,
     #[serde(default)]
     pub agent_skills: AgentSkillsConfig,
+    #[serde(default, skip_serializing_if = "ShimsConfig::is_empty")]
+    pub shims: ShimsConfig,
+}
+/// Programs run through the connection's proxy when called by name on the
+/// target, via `~/.local/bin/NAME` links to the client's `enclo-proxy-shim`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShimsConfig {
+    #[serde(default)]
+    pub programs: Vec<String>,
+}
+impl ShimsConfig {
+    fn is_empty(&self) -> bool {
+        self.programs.is_empty()
+    }
+    pub fn validate(&self) -> Result<()> {
+        for name in &self.programs {
+            ensure!(
+                name.len() <= 64
+                    && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                    && name != "enclo"
+                    && !name.starts_with("enclo-"),
+                "invalid services.shims program {name:?}: use a plain command name other than enclo"
+            );
+        }
+        Ok(())
+    }
 }
 impl ServiceConfig {
     pub fn tunnels_enabled(&self) -> bool {
@@ -41,9 +73,7 @@ impl ServiceConfig {
         })
     }
     pub fn client(&self) -> Option<&PathBuf> {
-        self.client_binary
-            .as_ref()
-            .or_else(|| self.secrets.as_ref()?.client_binary.as_ref())
+        self.client.as_ref()
     }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -109,8 +139,6 @@ mod skill_tests {
 pub struct SecretsConfig {
     /// Existing, trusted host secrets policy. Relative to the connection profile.
     pub config: PathBuf,
-    /// Optional executable built for the target machine, uploaded as `enclo`.
-    pub client_binary: Option<PathBuf>,
     #[serde(default = "default_port")]
     pub remote_proxy_port: u16,
     #[serde(default)]
@@ -181,7 +209,7 @@ impl Prepared {
             config: config.clone(),
             source_dir,
             snapshot: toml::to_string(&parsed)?,
-            binary: binary("enclo-secrets")?,
+            binary: crate::install_layout::host_helper("enclo-secrets")?,
             socket_enabled,
             proxy_enabled,
             ca,
@@ -464,7 +492,7 @@ impl HostServices {
                 &[],
             )
             .await
-            .context("client_binary must be executable on the target architecture/libc")?;
+            .context("the installed target client must run on the target; its architecture/libc must match this machine's")?;
         }
         let mut env = String::from("# Private connection environment\n");
         for (name, value) in &settings {
@@ -497,6 +525,10 @@ impl HostServices {
             if profile.services.agent_skills.enabled {
                 settings["skill_directories"] =
                     serde_json::to_value(profile.services.agent_skills.directories())?;
+            }
+            // Omitted when empty so older clients keep accepting the settings.
+            if !profile.services.shims.programs.is_empty() {
+                settings["shims"] = serde_json::to_value(&profile.services.shims.programs)?;
             }
             remote(
                 profile,
@@ -563,15 +595,6 @@ impl HostServices {
     }
 }
 
-fn binary(name: &str) -> Result<PathBuf> {
-    let sibling = std::env::current_exe()?.parent().unwrap().join(name);
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    which::which(name).with_context(|| {
-        format!("{name} not found beside enclo or on PATH; build the workspace first")
-    })
-}
 pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut file = OpenOptions::new()

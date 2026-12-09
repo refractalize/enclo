@@ -118,10 +118,33 @@ impl Systemd {
             script.push_str("exec /sbin/init\n");
             script
         } else {
-            String::from("set -eu\nssh-keygen -A\nmkdir -p /run/sshd\ntouch /run/enclo-ssh-prepared\nexec /usr/sbin/sshd -D -e -f /run/enclo-ssh/sshd_config\n")
+            String::from("set -eu\nssh-keygen -A\nmkdir -p /run/sshd\nsh /run/enclo-ssh/sshd-path.sh\ntouch /run/enclo-ssh-prepared\nexec /usr/sbin/sshd -D -e -f /run/enclo-ssh/sshd_config\n")
         }
     }
 }
+/// Runtime file that `sshd_config` includes; written in the container before sshd starts.
+const SSHD_PATH_CONF: &str = "/run/enclo-sshd-path.conf";
+
+fn sshd_config(user: &str) -> String {
+    format!("Port 22\nListenAddress 0.0.0.0\nHostKey /etc/ssh/ssh_host_ed25519_key\nAuthorizedKeysFile /run/enclo-ssh/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin prohibit-password\nAllowUsers {user}\nAllowTcpForwarding yes\nAllowStreamLocalForwarding yes\nGatewayPorts no\nStrictModes yes\nPidFile /run/enclo-sshd.pid\nSubsystem sftp internal-sftp\nInclude {SSHD_PATH_CONF}\n")
+}
+
+/// Root script run before sshd: put the SSH user's `~/.local/bin` first on PATH
+/// for every SSH session, including non-interactive commands that read no shell
+/// profile. The installed container client keeps `enclo` and its `gh` proxy shim
+/// there. sshd's own default PATH omits it and SetEnv cannot expand `~`, so the
+/// home directory is resolved in the container. Unusual home paths are skipped
+/// rather than risk an sshd configuration that fails to parse.
+fn sshd_path_script(user: &str, output: &str) -> String {
+    format!(
+        "home=$(getent passwd '{user}' | cut -d: -f6) || home=\n\
+         case \"$home\" in\n\
+         /*[!A-Za-z0-9_./-]*) ;;\n\
+         /*) printf 'SetEnv \"PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin\"\\n' \"$home\" ;;\n\
+         esac > '{output}'\n"
+    )
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Endpoint {
     pub name: String,
@@ -385,7 +408,11 @@ impl LocalContainer {
         }
         let public = output(Command::new("ssh-keygen").arg("-y").arg("-f").arg(&key)).await?;
         atomic_write(bootstrap.join("authorized_keys"), public)?;
-        atomic_write(bootstrap.join("sshd_config"), format!("Port 22\nListenAddress 0.0.0.0\nHostKey /etc/ssh/ssh_host_ed25519_key\nAuthorizedKeysFile /run/enclo-ssh/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin prohibit-password\nAllowUsers {}\nAllowTcpForwarding yes\nAllowStreamLocalForwarding yes\nGatewayPorts no\nStrictModes yes\nPidFile /run/enclo-sshd.pid\nSubsystem sftp internal-sftp\n", config.ssh.user))?;
+        atomic_write(bootstrap.join("sshd_config"), sshd_config(&config.ssh.user))?;
+        atomic_write(
+            bootstrap.join("sshd-path.sh"),
+            sshd_path_script(&config.ssh.user, SSHD_PATH_CONF),
+        )?;
         atomic_write(bootstrap.join("boot.sh"), config.systemd.bootstrap())?;
         if let Some(value) = &existing {
             if value["State"]["Running"] != true {
@@ -567,7 +594,7 @@ impl LocalContainer {
             output(podman().args(["exec", "--user=0", id, "ssh-keygen", "-A"]))
                 .await
                 .context("image must contain OpenSSH server and ssh-keygen")?;
-            let unit = b"[Unit]\nDescription=Enclo SSH access\nAfter=network.target\n[Service]\nExecStartPre=/usr/bin/mkdir -p /run/sshd\nExecStart=/usr/sbin/sshd -D -e -f /run/enclo-ssh/sshd_config\nRestart=on-failure\nKillMode=process\n[Install]\nWantedBy=multi-user.target\n";
+            let unit = b"[Unit]\nDescription=Enclo SSH access\nAfter=network.target\n[Service]\nExecStartPre=/usr/bin/mkdir -p /run/sshd\nExecStartPre=-/bin/sh /run/enclo-ssh/sshd-path.sh\nExecStart=/usr/sbin/sshd -D -e -f /run/enclo-ssh/sshd_config\nRestart=on-failure\nKillMode=process\n[Install]\nWantedBy=multi-user.target\n";
             let mut cmd = podman();
             cmd.args([
                 "exec",
@@ -863,4 +890,46 @@ fn atomic_write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn path_conf(passwd_line: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let getent = dir.path().join("getent");
+        fs::write(
+            &getent,
+            format!("#!/bin/sh\n[ \"$1 $2\" = 'passwd tim' ] && printf '%s\\n' '{passwd_line}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&getent, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = dir.path().join("path.conf");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-euc")
+            .arg(sshd_path_script("tim", output.to_str().unwrap()))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::read_to_string(output).unwrap()
+    }
+
+    #[test]
+    fn sshd_sessions_put_the_users_local_bin_first_on_path() {
+        assert!(sshd_config("tim").ends_with("Include /run/enclo-sshd-path.conf\n"));
+        assert_eq!(
+            path_conf("tim:x:501:1000::/home/tim:/usr/bin/zsh"),
+            "SetEnv \"PATH=/home/tim/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n"
+        );
+    }
+
+    #[test]
+    fn sshd_path_is_left_default_for_unknown_or_unusual_homes() {
+        assert_eq!(path_conf(""), "");
+        assert_eq!(path_conf("tim:x:501:1000::/home/a \"b:/bin/sh"), "");
+        assert_eq!(path_conf("tim:x:501:1000::relative:/bin/sh"), "");
+    }
 }

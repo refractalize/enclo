@@ -55,8 +55,6 @@ def check_https(root, binaries, env, target_port, expected_body):
     profile.write_text(f'''[target]
 ssh="{name}"
 config="ssh_config"
-[services]
-client_binary="{binaries}/enclo-container-client"
 [services.web]
 allow_https=true
 namespace="{name}"
@@ -190,8 +188,6 @@ def main():
         (root/'hosts/default.toml').write_text(f'[container]\nimage={json.dumps(args.image)}\nhostname="enclo-oak-default"\n[ssh]\nuser={json.dumps(args.ssh_user)}\n')
         (root/'connections/fixture.toml').write_text(f'''[target]
 host="default"
-[services]
-client_binary="{binaries}/enclo-container-client"
 [services.web]
 admin="127.0.0.1:{admin}"
 server="preview"

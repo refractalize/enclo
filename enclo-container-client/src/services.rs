@@ -19,6 +19,9 @@ pub struct Settings {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_directories: Vec<String>,
+    /// Programs linked in `~/.local/bin` to run through this connection's proxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shims: Vec<String>,
 }
 fn name_ok(name: &str) -> bool {
     !name.is_empty()
@@ -72,6 +75,9 @@ fn validate(settings: &Settings) -> Result<()> {
             [".agents/skills", ".claude/skills", ".cline/skills"].contains(&directory.as_str()),
             "invalid agent skill directory"
         );
+    }
+    for name in &settings.shims {
+        ensure!(crate::shim::name_ok(name), "invalid shim program name");
     }
     let generation = settings
         .generation
@@ -183,10 +189,48 @@ pub fn install(name: &str, settings: Settings) -> Result<()> {
             "refusing to overwrite an unmanaged ~/.local/bin/enclo"
         );
     }
-    atomic(&binary, &fs::read(std::env::current_exe()?)?, 0o700)?;
+    let client = fs::read(std::env::current_exe()?)?;
+    atomic(&binary, &client, 0o700)?;
     atomic(&marker, b"enclo-container-client\n", 0o600)?;
+    directory(&home.join(".local/libexec"), false)?;
+    directory(&home.join(".local/libexec/enclo"), false)?;
+    atomic(
+        &home.join(".local/libexec/enclo").join(crate::shim::BINARY),
+        &client,
+        0o700,
+    )?;
     skills::reconcile(&home, &root, name, Some(&settings))?;
     atomic(&path, &serde_json::to_vec(&settings)?, 0o600)?;
+    reconcile_shims(&home.join(".local/bin"), &root)?;
+    Ok(())
+}
+/// Keep `~/.local/bin/NAME -> ../libexec/enclo/enclo-proxy-shim` links for
+/// exactly the programs that some published connection shims. Only links to the
+/// shim are managed; a program the user installed under the same name is never
+/// replaced or removed.
+fn reconcile_shims(bin: &Path, root: &Path) -> Result<()> {
+    let mut wanted = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(root.join("connections"))? {
+        let path = entry?.path().join("active.json");
+        if path.exists() {
+            wanted.extend(read(&path)?.shims);
+        }
+    }
+    for entry in fs::read_dir(bin)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let managed =
+            fs::read_link(entry.path()).is_ok_and(|t| t == Path::new(crate::shim::LINK_TARGET));
+        if managed && !name.to_str().is_some_and(|n| wanted.contains(n)) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for name in wanted {
+        match std::os::unix::fs::symlink(crate::shim::LINK_TARGET, bin.join(&name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            result => result?,
+        }
+    }
     Ok(())
 }
 pub fn remove(name: &str, generation: &Path) -> Result<()> {
@@ -201,12 +245,17 @@ pub fn remove(name: &str, generation: &Path) -> Result<()> {
     if path.exists() && read(&path)?.generation == generation {
         skills::reconcile(&home()?, &root, name, None)?;
         fs::remove_file(path)?;
+        reconcile_shims(&home()?.join(".local/bin"), &root)?;
     }
     Ok(())
 }
 
 mod skills;
 pub fn load(selected: Option<&str>) -> Result<Option<PathBuf>> {
+    Ok(load_settings(selected)?.map(|settings| settings.generation))
+}
+/// Select a connection's published settings and apply its environment.
+pub fn load_settings(selected: Option<&str>) -> Result<Option<Settings>> {
     let selected = selected
         .map(str::to_owned)
         .or_else(|| std::env::var("ENCLO_CONNECTION").ok());
@@ -276,8 +325,8 @@ pub fn load(selected: Option<&str>) -> Result<Option<PathBuf>> {
     ] {
         std::env::remove_var(key);
     }
-    for (key, value) in settings.env {
+    for (key, value) in &settings.env {
         std::env::set_var(key, value);
     }
-    Ok(Some(settings.generation))
+    Ok(Some(settings))
 }

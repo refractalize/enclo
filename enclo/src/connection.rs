@@ -84,29 +84,37 @@ impl ConnectionProfile {
             *config = config.canonicalize().context("resolve SSH config")?;
         }
         if let Some(secrets) = &mut profile.services.secrets {
-            for file in std::iter::once(&mut secrets.config).chain(secrets.client_binary.iter_mut())
-            {
-                if file.is_relative() {
-                    *file = path.parent().unwrap_or(Path::new(".")).join(&file);
-                }
-                *file = file
-                    .canonicalize()
-                    .context("resolve secrets service configuration/client")?;
+            let file = &mut secrets.config;
+            if file.is_relative() {
+                *file = path.parent().unwrap_or(Path::new(".")).join(&file);
             }
+            *file = file
+                .canonicalize()
+                .context("resolve secrets service configuration")?;
         }
-        for file in profile.services.client_binary.iter_mut().chain(
-            profile
-                .services
-                .web
-                .iter_mut()
-                .flat_map(|web| web.binary.iter_mut().chain(web.ca_certificate.iter_mut())),
-        ) {
+        for file in profile
+            .services
+            .web
+            .iter_mut()
+            .flat_map(|web| web.binary.iter_mut().chain(web.ca_certificate.iter_mut()))
+        {
             if file.is_relative() {
                 *file = path.parent().unwrap_or(Path::new(".")).join(&*file);
             }
             *file = file
                 .canonicalize()
                 .with_context(|| format!("resolve connection service file {}", file.display()))?;
+        }
+        // Services that run the target client use the installed build for this
+        // machine's architecture.
+        let services = &profile.services;
+        if services.secrets.is_some()
+                || services.web.is_some()
+                || services.tunnels_enabled()
+                || services.agent_skills.enabled
+            || !services.shims.programs.is_empty()
+        {
+            profile.services.client = crate::install_layout::bundled_client();
         }
         profile.validate()?;
         Ok(profile)
@@ -119,20 +127,28 @@ impl ConnectionProfile {
         if self.services.tunnels_enabled() {
             ensure!(
                 self.services.client().is_some(),
-                "tunnels require a configured target client"
+                "tunnels require an installed target build of enclo-container-client for this architecture"
             );
         }
         if let Some(web) = &self.services.web {
             web.validate()?;
             ensure!(
                 self.services.client().is_some(),
-                "web publishing requires services.client_binary"
+                "web publishing requires an installed target build of enclo-container-client for this architecture"
+            );
+        }
+        if !self.services.shims.programs.is_empty() {
+            self.services.shims.validate()?;
+            ensure!(
+                self.services.client().is_some()
+                    && self.services.secrets.is_some(),
+                "services.shims requires the secrets proxy and an installed target build of enclo-container-client for this architecture"
             );
         }
         if self.services.agent_skills.enabled {
             ensure!(
                 self.services.client().is_some(),
-                "services.agent_skills requires services.client_binary or services.secrets.client_binary"
+                "services.agent_skills requires an installed target build of enclo-container-client for this architecture"
             );
             ensure!(
                 !self.services.agent_skills.agents.is_empty(),
@@ -791,12 +807,38 @@ mod tests {
                 .and_then(|p| p.validate().map(|_| p).map_err(serde::de::Error::custom));
             assert!(result.is_err());
         }
-        let profile: ConnectionProfile = toml::from_str(&format!("{base}[services.secrets]\nconfig='secrets.toml'\nclient_binary='client'\n[services.agent_skills]\nenabled=true")).unwrap();
+        let mut profile: ConnectionProfile = toml::from_str(&format!("{base}[services.secrets]\nconfig='secrets.toml'\n[services.agent_skills]\nenabled=true")).unwrap();
+        assert!(profile.validate().is_err());
+        profile.services.client = Some("client".into());
         profile.validate().unwrap();
         assert_eq!(
             serde_json::to_value(&profile.services.agent_skills.agents).unwrap(),
             serde_json::json!(["agents", "claude"])
         );
+    }
+    #[test]
+    fn shims_require_the_proxy_client_and_plain_program_names() {
+        let base = "[target]\nssh='example'\n";
+        let secrets = "[services.secrets]\nconfig='secrets.toml'\n";
+        let profile = |text: &str| {
+            toml::from_str::<ConnectionProfile>(&format!("{base}{text}")).map(|mut p| {
+                p.services.client = Some("client".into());
+                p
+            })
+        };
+        let valid = profile(&format!("{secrets}[services.shims]\nprograms=['gh','npm']")).unwrap();
+        valid.validate().unwrap();
+        assert_eq!(valid.services.shims.programs, ["gh", "npm"]);
+        for programs in ["['enclo']", "['enclo-web']", "['../gh']", "['']", "['-x']"] {
+            let p = profile(&format!("{secrets}[services.shims]\nprograms={programs}")).unwrap();
+            assert!(p.validate().is_err(), "{programs}");
+        }
+        assert!(profile("[services.shims]\nprograms=['gh']").unwrap().validate().is_err());
+        assert!(profile("[services.shims]\nprogram=['gh']").is_err());
+        // The client is never configured in the profile.
+        for removed in ["[services]\nclient_binary='c'", "[services]\nclient='c'", "[services.secrets]\nconfig='s'\nclient_binary='c'"] {
+            assert!(toml::from_str::<ConnectionProfile>(&format!("{base}{removed}")).is_err(), "{removed}");
+        }
     }
     #[test]
     fn host_target_schema_is_exclusive() {

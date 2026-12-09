@@ -47,14 +47,11 @@ Supply an existing Caddy instance with a dedicated loopback HTTP server and a fa
 }
 ```
 
-Configure the connection profile on the host. Install `enclo-web` beside the selected target-compatible `enclo-container-client`. Both web and tunnel helpers are discovered there. Existing profiles may still override the web helper with `services.web.binary`. Relative file paths resolve against the profile directory.
+Configure the connection profile on the host. `enclo-web` and `enclo-tunnel` are discovered beside the target client: the installed build for the host's architecture. Existing profiles may still override the web helper with `services.web.binary`. Relative file paths resolve against the profile directory.
 
 ```toml
 [target]
 host = "default"
-
-[services]
-client_binary = "/path/to/enclo-container-client"
 
 [services.web]
 server = "enclo"
@@ -73,7 +70,7 @@ Caddy running as the same user as Enclo can use the default private runtime dire
 
 The host chooses the namespace from `services.web.namespace`, the assigned hostname of the running managed container, or the external connection profile name, in that order. External names are lowercased and underscores become hyphens. Site names can contain multiple lowercase DNS labels separated by dots. For example, `enclo web publish x.y --port 5173` in the `container-name` namespace publishes `x.y.container-name.localhost`. Each registration matches that exact hostname. Each label can be up to 63 characters and the full hostname up to 253. The target can publish only a port on its own loopback. The target user controls the registration socket, so processes running as that user share this capability.
 
-On the target, `enclo --connection NAME web list` selects a connection explicitly. The launcher finds `enclo-web` in the selected connection's private generation and passes the remaining arguments through. Enabling agent skills installs the bundled `enclo-web` skill for the configured agents. Web publishing can run with secrets disabled. Existing `services.secrets.client_binary` profiles remain supported.
+On the target, `enclo --connection NAME web list` selects a connection explicitly. The launcher finds `enclo-web` in the selected connection's private generation and passes the remaining arguments through. Enabling agent skills installs the bundled `enclo-web` skill for the configured agents. Web publishing can run with secrets disabled.
 
 ## HTTP and HTTPS previews
 

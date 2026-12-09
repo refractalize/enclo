@@ -2,6 +2,7 @@
 //!
 //! Hosts, services, and sessions have independent lifetimes.
 pub mod connection;
+pub mod install_layout;
 pub mod lifecycle;
 pub mod session_registry;
 

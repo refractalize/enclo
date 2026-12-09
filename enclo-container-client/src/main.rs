@@ -5,6 +5,7 @@ mod get;
 mod proxy;
 mod run;
 mod services;
+mod shim;
 mod util;
 
 use clap::{Parser, Subcommand};
@@ -129,6 +130,19 @@ async fn main() -> anyhow::Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    // Program shims are links named after the program to this binary installed
+    // as enclo-proxy-shim.
+    if std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .is_ok_and(|p| p.file_name() == Some(shim::BINARY.as_ref()))
+    {
+        anyhow::ensure!(
+            shim::name_ok(invoked),
+            "run {} through a link named after the program it shims",
+            shim::BINARY
+        );
+        return shim::run(invoked, &argv[1..]);
+    }
     // Secrets commands may be installed as hard links to this multicall binary.
     // The launcher passes only the command's own arguments.
     let component = invoked

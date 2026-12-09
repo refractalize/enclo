@@ -168,8 +168,8 @@ def main():
 
         if args.secrets:
             with (config / 'connections/work.toml').open('a') as stream:
-                stream.write('\n[services.secrets]\nconfig="../secrets.toml"\nremote_proxy_port=18081\n'
-                             f'client_binary={json.dumps(str(client))}\n')
+                # The client is found beside the enclo binary under test.
+                stream.write('\n[services.secrets]\nconfig="../secrets.toml"\nremote_proxy_port=18081\n')
             # Local HTTPS upstream: exercises both MITM trust in the session and
             # normal certificate verification by the host proxy. No public API.
             subprocess.run(['openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes',
