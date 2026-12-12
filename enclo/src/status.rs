@@ -23,7 +23,7 @@ pub async fn collect(config: &Path, runtime: Option<&Path>) -> Status {
             crate::local_container::LocalContainer::list(config)
         ),
         services(runtime),
-        crate::session_registry::list_all(runtime),
+        crate::session_registry::list_all_detailed(runtime),
     );
     match hosts {
         Ok(Ok(Value::Array(hosts))) => {
@@ -42,11 +42,16 @@ pub async fn collect(config: &Path, runtime: Option<&Path>) -> Status {
     status.services = services.0;
     status.errors.extend(services.1);
     match sessions {
-        Ok(mut sessions) => {
+        Ok(listing) => {
+            let mut sessions = listing.sessions;
             sessions.sort_by(|a, b| {
                 (&a.connection, &a.session.id).cmp(&(&b.connection, &b.session.id))
             });
             status.sessions = sessions;
+            // Owners that did not answer are neither listed nor silently dropped.
+            status
+                .errors
+                .extend(listing.unreadable.iter().map(ToString::to_string));
         }
         Err(error) => status.errors.push(format!("sessions: {error:#}")),
     }

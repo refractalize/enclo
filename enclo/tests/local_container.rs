@@ -54,6 +54,13 @@ if a[:2] == ['container','exists']: sys.exit(0 if v and v.get('Name',a[2])==a[2]
 if a[:2] == ['image','inspect']:
     if a[2] == 'missing:latest': sys.exit(125)
     print('{}')
+elif a[:2] == ['image','exists']:
+    # remote:latest is present only once pulled; missing:latest never is.
+    sys.exit(1 if a[2] == 'missing:latest' or (a[2] == 'remote:latest' and not (root/'pulled').exists()) else 0)
+elif a[0] == 'pull':
+    if a[1] != 'remote:latest': print('Error: unauthorized', file=sys.stderr); sys.exit(125)
+    print('Copying blob 0123456789ab done', file=sys.stderr)
+    (root/'pulled').touch(); print('sha256:0123456789abcdef')
 elif a[:2] == ['volume','ls']:
     scope=a[a.index('--filter')+1].split('=',2)[2]
     found=[json.loads(f.read_text()) for f in root.glob('volume*.json')]
@@ -82,6 +89,7 @@ elif a[0]=='run' and '--rm' in a:
         print('root:x:0:0::/root:/bin/sh' if a[-1]=='root' else f'dev:x:{os.getuid()}:{os.getgid()}::/home/dev:/bin/sh')
     else: volume_data(a[a.index('--volume')+1].split(':')[0]).mkdir(exist_ok=True)
 elif a[0] == 'rm':
+    if (root/'fail-rm').exists(): print('Error: removal failed', file=sys.stderr); sys.exit(125)
     assert '--volumes' not in a and '-v' not in a
     assert a[-1] == v['Id']
     assert not v['State']['Running'] or '--force' in a
@@ -120,6 +128,7 @@ elif a[0] == 'ps': print(json.dumps([v] if v else []))
 elif a[0] == 'exec':
     if 'getent' in a:
         print('root:x:0:0::/root:/bin/sh' if a[-1] == 'root' else f'dev:x:{os.getuid()}:{os.getgid()}::/home/dev:/bin/sh')
+    elif '/run/enclo-sshd-path-skipped' in a: sys.exit(0 if (root/'sshd-path-skipped').exists() else 1)
     elif 'enclo-container-checkpoint' in a:
         args=a[a.index('sh'):]
         args[3]=args[3].replace('/var/lib/enclo',str(root/'checkpoint'))
@@ -147,7 +156,11 @@ elif a[0] == 'exec':
         if (root/'fail-proc').exists(): sys.exit(9)
     elif 'id' in a: print(os.getuid())
     elif 'cat' in a: print((root/'host.pub').read_text() if (root/'host.pub').exists() else 'ssh-ed25519 AAAATEST fixture')
-    elif 'sh' in a: (root/'unit').write_text(sys.stdin.read())
+    elif 'sh' in a:
+        assert 'enclo-sshd.service' in a[-1]
+        unit=sys.stdin.read()
+        if not (root/'unit').exists() or (root/'unit').read_text() != unit:
+            (root/'unit').write_text(unit); print('changed')
     elif 'ssh-keygen' in a or 'systemctl' in a or 'test' in a: pass
     else: raise Exception(a)
 else: raise Exception(a)
@@ -158,6 +171,12 @@ else: raise Exception(a)
 import sys, os
 from pathlib import Path
 a=sys.argv[1:]
+if '-G' in a:
+    # Resolve aliases from FIXTURE/ssh-aliases ("alias port" lines) to loopback.
+    aliases=Path(os.environ['FIXTURE'],'ssh-aliases')
+    known=dict(l.split() for l in aliases.read_text().splitlines()) if aliases.exists() else {}
+    print(f"hostname {'127.0.0.1' if a[-1] in known else a[-1]}\nport {known.get(a[-1],'22')}")
+    sys.exit(0)
 config=Path(a[a.index('-F')+1]).read_text()
 assert 'StrictHostKeyChecking yes' in config
 assert 'HostKeyAlias enclo-abc' in config
@@ -684,17 +703,133 @@ fn lifecycle_lock_is_shared_across_runtime_directories() {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    let result = fixture.run(&[
-        "host",
-        "start",
-        "dev",
-        "--runtime-dir",
-        fixture.dir.join("another-runtime").to_str().unwrap(),
-    ]);
-    assert!(!result.status.success());
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("lifecycle operation already in progress")
+    // Another operation, even from another runtime directory, waits for the
+    // lock instead of failing, and proceeds once it is released.
+    let calls = fs::read_to_string(fixture.dir.join("calls")).unwrap();
+    let child = fixture
+        .command(&[
+            "host",
+            "start",
+            "dev",
+            "--runtime-dir",
+            fixture.dir.join("another-runtime").to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // Nothing touched the machine while the lock was held.
+    assert_eq!(
+        calls,
+        fs::read_to_string(fixture.dir.join("calls")).unwrap()
     );
+    drop(lock);
+    let result = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(stderr.contains("Waiting for another lifecycle operation on host 'dev'"));
+    assert_ne!(
+        calls,
+        fs::read_to_string(fixture.dir.join("calls")).unwrap()
+    );
+}
+
+#[test]
+fn first_start_pulls_a_missing_image_with_progress_on_stderr() {
+    let f = Fixture::new();
+    let path = f.dir.join("config/hosts/dev.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{}[home]\nenabled=true\n",
+            original
+                .replace("fixture:latest", "remote:latest")
+                .replace("volumes=['volume:/home/dev']\n", "")
+        ),
+    )
+    .unwrap();
+    let result = f.run(&["host", "start", "dev"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(stderr.contains("Pulling image remote:latest"));
+    assert!(stderr.contains("Copying blob"));
+    // Podman's pull output never reaches the JSON on stdout.
+    let endpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(endpoint["running"], true);
+    let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
+    let position = |prefix: &str| calls.lines().position(|l| l.starts_with(prefix)).unwrap();
+    // Pulled before the image is probed for accounts or run.
+    assert!(position("[\"pull\"") < position("[\"run\", \"--rm\""));
+    assert!(position("[\"pull\"") < position("[\"run\", \"--detach\""));
+    f.ok(&["host", "start", "dev"]);
+    let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().filter(|l| l.starts_with("[\"pull\"")).count(),
+        1
+    );
+
+    // A failed pull creates nothing.
+    let g = Fixture::new();
+    let path = g.dir.join("config/hosts/dev.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, original.replace("fixture:latest", "missing:latest")).unwrap();
+    let result = g.run(&["host", "start", "dev"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("could not pull image missing:latest"));
+    let calls = fs::read_to_string(g.dir.join("calls")).unwrap();
+    assert!(!calls.lines().any(|l| l.starts_with("[\"run\"")));
+}
+
+#[test]
+fn systemd_unit_is_upgraded_on_start_and_sshd_restarted_only_when_changed() {
+    let f = Fixture::new();
+    let path = f.dir.join("config/hosts/dev.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n[systemd]\nenabled=true\n")).unwrap();
+    let restarts = || {
+        fs::read_to_string(f.dir.join("calls"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"restart\", \"enclo-sshd.service\""))
+            .count()
+    };
+    f.ok(&["host", "start", "dev"]);
+    let unit = fs::read_to_string(f.dir.join("unit")).unwrap();
+    assert!(unit.contains("ExecStartPre=/bin/sh /run/enclo-ssh/sshd-path.sh\n"));
+    assert!(unit.contains("ExecStart=/usr/sbin/sshd -D -e -f /run/enclo-sshd_config\n"));
+    assert_eq!(restarts(), 1);
+    f.ok(&["host", "start", "dev"]);
+    assert_eq!(restarts(), 1);
+    // A container provisioned by an older enclo keeps its old unit in the
+    // writable layer; the next start replaces it and restarts sshd.
+    fs::write(
+        f.dir.join("unit"),
+        unit.replace("/run/enclo-sshd_config", "/run/enclo-ssh/sshd_config"),
+    )
+    .unwrap();
+    f.ok(&["host", "stop", "dev"]);
+    f.ok(&["host", "start", "dev"]);
+    assert_eq!(fs::read_to_string(f.dir.join("unit")).unwrap(), unit);
+    assert_eq!(restarts(), 2);
+}
+
+#[test]
+fn old_sshd_without_setenv_is_reported_on_start() {
+    let f = Fixture::new();
+    let first = f.run(&["host", "start", "dev"]);
+    assert!(first.status.success());
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("OpenSSH 7.8"));
+    fs::write(f.dir.join("sshd-path-skipped"), "").unwrap();
+    let second = f.run(&["host", "start", "dev"]);
+    assert!(second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("older than OpenSSH 7.8"));
+    let script = fs::read_to_string(f.state().join("bootstrap/sshd-path.sh")).unwrap();
+    assert!(script.contains("/usr/sbin/sshd' -t -f"));
+    assert!(!fs::read_to_string(f.state().join("bootstrap/sshd_config"))
+        .unwrap()
+        .contains("Include"));
 }
 
 #[test]
@@ -922,7 +1057,11 @@ fn nested_podman_rejects_root_account_and_stops_machine() {
 #[test]
 #[cfg(not(target_os = "linux"))]
 fn gpu_and_desktop_are_rejected_off_linux_before_podman() {
-    for extra in ["[gpu]\nnvidia=['all']", "[desktop]\nwayland=true", "[desktop.dbus]\nenabled=true"] {
+    for extra in [
+        "[gpu]\nnvidia=['all']",
+        "[desktop]\nwayland=true",
+        "[desktop.dbus]\nenabled=true",
+    ] {
         let f = Fixture::new();
         let path = f.dir.join("config/hosts/dev.toml");
         let original = fs::read_to_string(&path).unwrap();
@@ -1195,20 +1334,35 @@ fn managed_timezone_defaults_to_local_and_accepts_explicit_zones() {
         "local".to_owned()
     } else {
         let link = fs::read_link("/etc/localtime").unwrap();
-        link.to_str().unwrap().rsplit_once("zoneinfo/").unwrap().1.to_owned()
+        link.to_str()
+            .unwrap()
+            .rsplit_once("zoneinfo/")
+            .unwrap()
+            .1
+            .to_owned()
     };
-    for (setting, expected) in [(None, local.as_str()), (Some("UTC"), "UTC"),
-        (Some("Europe/Paris"), "Europe/Paris")] {
+    for (setting, expected) in [
+        (None, local.as_str()),
+        (Some("UTC"), "UTC"),
+        (Some("Europe/Paris"), "Europe/Paris"),
+    ] {
         let f = Fixture::new();
         let path = f.dir.join("config/hosts/dev.toml");
         if let Some(zone) = setting {
             let config = fs::read_to_string(&path).unwrap();
-            fs::write(&path, config.replace("[container]", &format!("[container]\ntimezone='{zone}'"))).unwrap();
+            fs::write(
+                &path,
+                config.replace("[container]", &format!("[container]\ntimezone='{zone}'")),
+            )
+            .unwrap();
         }
         f.ok(&["host", "start", "dev"]);
         let calls = fs::read_to_string(f.dir.join("calls")).unwrap();
-        let run = calls.lines().map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
-            .find(|args| args[0] == "run").unwrap();
+        let run = calls
+            .lines()
+            .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+            .find(|args| args[0] == "run")
+            .unwrap();
         assert!(run.windows(2).any(|args| args == ["--tz", expected]));
     }
 }
@@ -1219,7 +1373,11 @@ fn pids_limit_accepts_live_update_and_is_passed_on_recreation() {
     f.ok(&["host", "start", "dev"]);
     let profile = f.dir.join("config/hosts/dev.toml");
     let config = fs::read_to_string(&profile).unwrap();
-    fs::write(&profile, config.replace("[container]", "[container]\npids_limit=8192")).unwrap();
+    fs::write(
+        &profile,
+        config.replace("[container]", "[container]\npids_limit=8192"),
+    )
+    .unwrap();
     let mismatch = f.run(&["host", "start", "dev"]);
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("podman update --pids-limit 8192"));
@@ -1846,4 +2004,191 @@ fn rename_leaves_externally_managed_profiles_alone() {
         fs::read_to_string(f.dir.join(format!("data-{home}/notes"))).unwrap(),
         "keep"
     );
+}
+
+#[test]
+fn failed_rename_is_undone_and_can_be_retried() {
+    let f = Fixture::new();
+    let config = "[container]\nimage='fixture:latest'\n[ssh]\nuser='dev'\n[home]\nenabled=true\n";
+    fs::write(f.dir.join("config/hosts/dev.toml"), config).unwrap();
+    f.ok(&["host", "start", "dev"]);
+    fs::write(f.dir.join("home/notes"), "keep").unwrap();
+    let key = fs::read(f.state().join("client_ed25519")).unwrap();
+    // An exported ~/.ssh/config entry for the old name.
+    let home = f.dir.join("user-home");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let exported = f
+        .command(&["host", "export", "dev", "--add"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(exported.status.success());
+    f.ok(&["host", "stop", "dev"]);
+    let volumes = || {
+        let mut names: Vec<_> = fs::read_dir(&f.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("volume"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = volumes();
+    let new_state = f.state().parent().unwrap().join("forbes");
+
+    // The last step, removing the old container, fails: everything is undone.
+    fs::write(f.dir.join("fail-rm"), "").unwrap();
+    let failed = f
+        .command(&["host", "rename", "dev", "forbes"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(stderr.contains("failed and was undone"), "{stderr}");
+    assert_eq!(volumes(), before);
+    assert!(f.dir.join("config/hosts/dev.toml").exists());
+    assert!(!f.dir.join("config/hosts/forbes.toml").exists());
+    assert_eq!(fs::read(f.state().join("client_ed25519")).unwrap(), key);
+    assert!(!new_state.exists());
+    assert_eq!(f.ok(&["host", "status", "dev"])["running"], false);
+    assert_eq!(
+        fs::read_to_string(f.dir.join("config/connections/work.toml")).unwrap(),
+        "[target]\nhost='dev'\n"
+    );
+
+    // A leftover lock-only state directory does not block the retry.
+    fs::create_dir_all(&new_state).unwrap();
+    fs::set_permissions(&new_state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(new_state.join("lifecycle.lock"), "").unwrap();
+    fs::remove_file(f.dir.join("fail-rm")).unwrap();
+    let renamed = f
+        .command(&["host", "rename", "dev", "forbes"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&renamed.stderr);
+    assert!(renamed.status.success(), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&renamed.stdout).unwrap();
+    assert_eq!(
+        report["exported_ssh_aliases"],
+        serde_json::json!(["enclo-dev"])
+    );
+    assert!(
+        stderr.contains("enclo host export forbes --add"),
+        "{stderr}"
+    );
+    assert!(!f.state().exists());
+    assert_eq!(fs::read(new_state.join("client_ed25519")).unwrap(), key);
+    assert!(f.ok(&["host", "status", "forbes"]).is_null());
+    let started = f.ok(&["host", "start", "forbes"]);
+    let volume = started["home"]["volume"].as_str().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.dir.join(format!("data-{volume}/notes"))).unwrap(),
+        "keep"
+    );
+
+    // Real state for the new name is still refused before anything changes.
+    let g = Fixture::new();
+    g.ok(&["host", "start", "dev"]);
+    g.ok(&["host", "stop", "dev"]);
+    let taken = g.state().parent().unwrap().join("forbes");
+    fs::create_dir_all(&taken).unwrap();
+    fs::write(taken.join("client_ed25519"), "other").unwrap();
+    let refused = g.run(&["host", "rename", "dev", "forbes"]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("already exists"));
+    assert!(g.ok(&["host", "status", "dev"]).is_object());
+}
+
+/// Serve a live session owner that answers status queries until dropped.
+fn serve_session(
+    runtime: &std::path::Path,
+    connection: &str,
+    target: &str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let registration = enclo::session_registry::Registry::resolve(
+        std::path::Path::new(&format!("{connection}.toml")),
+        Some(runtime),
+    )
+    .unwrap()
+    .register(target.into())
+    .unwrap();
+    let id = registration.info.id.clone();
+    let task = tokio::spawn(async move { while registration.next_request().await.is_ok() {} });
+    (id, task)
+}
+
+#[tokio::test]
+#[ignore = "binds local session sockets"]
+async fn host_stop_finds_sessions_through_exported_aliases_and_unresponsive_owners() {
+    use std::os::unix::fs::DirBuilderExt;
+    let f = Fixture::new();
+    let runtime = f.dir.join("runtime");
+    let endpoint = f.ok(&["host", "start", "dev"]);
+    let port = endpoint["port"].as_u64().unwrap();
+    let stop = || async {
+        tokio::process::Command::from(f.command(&["host", "stop", "dev"]))
+            .output()
+            .await
+            .unwrap()
+    };
+    // A session elsewhere does not block stopping.
+    let (_, other) = serve_session(&runtime, "remote", "server.example");
+    // The default exported alias, and any alias that resolves to the port.
+    for target in ["enclo-dev", "work-box"] {
+        fs::write(f.dir.join("ssh-aliases"), format!("work-box {port}\n")).unwrap();
+        let (id, task) = serve_session(&runtime, "manual", target);
+        let result = stop().await;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(stderr.contains("active sessions"), "{stderr}");
+        assert!(stderr.contains(&id), "{stderr}");
+        task.abort();
+        let _ = task.await;
+    }
+    // An owner that never answers is listed as an error by status and blocks
+    // a stop unless its connection profile targets another host.
+    let dir =
+        enclo::connection_runtime::directory(std::path::Path::new("stuck.toml"), Some(&runtime))
+            .unwrap();
+    enclo::connection_runtime::prepare(&dir).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.join("sessions"))
+        .unwrap();
+    let stuck = "0123456789abcdef0123456789abcdef";
+    let listener = tokio::net::UnixListener::bind(dir.join("sessions").join(stuck)).unwrap();
+    let hold = tokio::spawn(async move {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            streams.push(stream);
+        }
+    });
+    let status = tokio::process::Command::from(f.command(&["status", "--json"]))
+        .output()
+        .await
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["sessions"].as_array().unwrap().len(), 1);
+    assert!(status["errors"][0]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("sessions/stuck/{stuck}")));
+    let result = stop().await;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("did not answer"), "{stderr}");
+    fs::write(
+        f.dir.join("config/connections/stuck.toml"),
+        "[target]\nhost='other'\n",
+    )
+    .unwrap();
+    let result = stop().await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    hold.abort();
+    other.abort();
 }

@@ -119,8 +119,9 @@ user = "developer"
 ```
 
 Without a `[systemd]` section, the container uses Podman's `--init` with foreground
-`sshd -D -e`. The bootstrap generates host keys, creates `/run/sshd`, then replaces
-itself with sshd. The image needs `/bin/sh`, `ssh-keygen`, `/usr/sbin/sshd`, `mkdir`,
+`sshd -D -e`. The bootstrap generates host keys, creates `/run/sshd`, writes the
+runtime sshd configuration (see the session PATH below), then replaces itself with
+sshd. The image needs `/bin/sh`, `ssh-keygen`, `/usr/sbin/sshd`, `mkdir`,
 `touch`, `test`, and an existing unlocked account with the Podman user's UID (your
 own UID on Linux; see [macOS](#macos) for Podman machines). No
 systemd commands run in this mode. Podman's init handles signals and orphaned
@@ -219,9 +220,9 @@ writable filesystem and does not apply changed configuration.
 survive recreation in named volumes or host bind mounts; enclo never passes
 Podman's `--volumes` removal option. A running container is refused unless
 `--force` is supplied, regardless of whether its sessions are tracked by enclo.
-Recreate validates configuration and requires the image to be available locally
-before removing the old container. This protects against invalid config and a
-missing image, but is not a rollback mechanism: if the replacement fails later
+Recreate validates configuration and makes the image available (pulling it when it
+is not present locally) before removing the old container. This protects against
+invalid config and a missing image, but is not a rollback mechanism: if the replacement fails later
 (e.g. invalid device/mount or failed SSH provisioning), the old writable layer has
 already been discarded. The replacement is left available for inspection.
 
@@ -239,28 +240,31 @@ empty machine with a new SSH identity. Use `host rename` instead:
 podman volume rm enclo-home-...-default ...
 ```
 
-Rename refuses a running host, an existing destination profile, state directory,
-container or volume. It then removes the stopped container (discarding its
-writable layer, as `recreate` does), copies every volume labelled for the host,
-whether or not it is still configured, to the new name with `podman volume
-export`/`import`, moves the persistent state directory (SSH identity and export
-trust), renames the profile, and updates `[target] host` in connection profiles
-that named the old host. Volume contents, ownership and initialization
+Rename holds the lifecycle locks of both names and refuses a running host, an
+existing destination profile, state directory, container or volume before changing
+anything. It then copies every volume labelled for the host, whether or not it is
+still configured, to the new name with `podman volume export`/`import`, moves the
+persistent state (SSH identity and export trust), renames the profile, and finally
+removes the stopped container (discarding its writable layer, as `recreate` does).
+It then updates `[target] host` in connection profiles that named the old host. Volume contents, ownership and initialization
 checkpoints are preserved, so initialization scripts do not run again.
 
 If the profiles are managed elsewhere, such as symlinks from a dotfiles or
 home-manager configuration, rename the host there first so `hosts/NEW.toml`
 exists: rename then uses it and leaves both profile files alone (warning if the
 old one remains). Symlinked connection profiles are never rewritten; rename
-lists those still naming the old host so their source can be updated. If a copy
-fails, the copies made so far are deleted and the profile and state are left
-unchanged, so the command can be retried. The original volumes are never
-deleted.
+lists those still naming the old host so their source can be updated. If any
+step up to removing the container fails, the steps already taken are undone:
+copied volumes are deleted and the state and profile are moved back, so the old
+host is unchanged and the command can be retried. Anything that cannot be undone
+is listed in the error. The original volumes are never deleted.
 
 The new container gets a new default hostname (`enclo-<machine>-NEW`) unless
 `[container] hostname` is set, and web publishing namespaces follow it. An
-`~/.ssh/config` entry written by `host export --add` keeps its old alias; rerun
-`host export NEW --add` and remove the old block.
+`~/.ssh/config` entry written by `host export --add` for the old name refers to the
+old state and stops working; rename lists those aliases (`exported_ssh_aliases`)
+and warns. Rerun `host export NEW --add` (with `--ssh-alias` for a custom alias)
+and remove the old block.
 
 Services supervisors remain separately controlled. Stop them before recreation,
 or reload an unhealthy supervisor afterward to connect to the new instance.
@@ -285,7 +289,8 @@ $ENCLO_STATE_DIR/containers/<config-root-hash>/dev/
     known_hosts           # current logical-machine host key used by SSH exports
     bootstrap/            # read-only bind mount; no private keys
         authorized_keys
-        sshd_config
+        sshd_config       # base sshd configuration
+        sshd-path.sh      # writes /run/enclo-sshd_config before each sshd start
         boot.sh
     instances/<container-id>/
         known_hosts       # pin for that specific container instance
@@ -329,7 +334,9 @@ separate temporary state, and never write identities into the normal home state.
 
 Service shutdown leaves the machine and independent sessions running. Machine
 shutdown refuses tracked active sessions in the selected runtime unless `--force`
-is given. It cannot account for SSH sessions launched outside enclo. On machine
+is given, including sessions that reach the host through an exported alias and
+session owners that do not answer (see [commands](commands.md#host-lifecycle)).
+It cannot account for SSH sessions launched outside enclo. On machine
 shutdown a running services supervisor detects transport loss and remains
 available with an unhealthy status; stop it or reload after restarting the machine.
 Automatic dependent-supervisor shutdown is not implemented yet.
@@ -458,7 +465,13 @@ settings are published at `~/.local/state/enclo/connections/NAME/active.json`.
 Ordinary SSH sessions can invoke `~/.local/bin/enclo get SECRET` directly; no
 shell startup files are modified. Local SSH containers start sshd with
 `~/.local/bin` first on PATH for every session, including non-interactive SSH
-commands; on other targets add `~/.local/bin` to your shell PATH if needed.
+commands (`~/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+set with sshd's `SetEnv`). This needs OpenSSH 7.8 or later in the image; with an
+older sshd (for example Ubuntu 18.04 or CentOS 7) the setting is checked with
+`sshd -t`, left out, and `host start` warns, so SSH access still works with sshd's
+default PATH. In systemd mode, `host start` rewrites `enclo-sshd.service` and
+restarts it when the unit changed; existing sessions keep running. On other targets
+add `~/.local/bin` to your shell PATH if needed.
 
 ### Program shims
 

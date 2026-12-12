@@ -28,6 +28,10 @@ image = "localhost/enclo-ssh-test:latest"
 user = "developer"
 ```
 
+The image needs an OpenSSH server; OpenSSH 7.8 or later also gets `~/.local/bin` on
+the session PATH. When the image is not present locally, the first `host start`
+pulls it, with progress on stderr.
+
 A connection profile:
 
 ```toml

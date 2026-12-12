@@ -315,6 +315,16 @@ async fn main() -> Result<()> {
                         report.from
                     );
                 }
+                if !report.exported_ssh_aliases.is_empty() {
+                    eprintln!(
+                        "Warning: ~/.ssh/config still has enclo-managed entries for host '{}' (Host {}); they refer to its old state and no longer work. After starting '{}', run enclo host export {} --add (with --ssh-alias for a custom alias), then delete the old '# BEGIN enclo ... {}' blocks",
+                        report.from,
+                        report.exported_ssh_aliases.join(", Host "),
+                        report.to,
+                        report.to,
+                        report.from
+                    );
+                }
                 if !report.volumes.is_empty() {
                     eprintln!(
                         "Copied {} volume(s). After checking host '{}', remove the originals with: podman volume rm {}",
@@ -377,12 +387,16 @@ async fn main() -> Result<()> {
                 // Stopping the machine necessarily kills its SSH sessions.
                 if !force {
                     if let Some(endpoint) = machine.status().await? {
-                        let target = format!("enclo-{}", endpoint.container_id);
-                        let sessions =
-                            enclo::session_registry::list_all(runtime_dir.as_deref()).await?;
+                        let listing =
+                            enclo::session_registry::list_all_detailed(runtime_dir.as_deref())
+                                .await?;
+                        let active = machine
+                            .sessions_using(&endpoint, &listing, &config_dir())
+                            .await;
                         anyhow::ensure!(
-                            !sessions.iter().any(|s| s.session.target == target),
-                            "container has active sessions; close them or use --force"
+                            active.is_empty(),
+                            "container has active sessions; close them or use --force:\n  {}",
+                            active.join("\n  ")
                         );
                     }
                 }
@@ -409,39 +423,75 @@ async fn main() -> Result<()> {
             if let Some(services) = &services {
                 services.stop(runtime_dir.as_deref()).await?;
             }
-            if operation == "recreate" {
-                let endpoint = machine.recreate(force).await?;
-                if let Some(services) = &services {
-                    services
-                        .restore(
-                            runtime_dir.as_deref(),
-                            &config_dir(),
-                            cli.state_dir.as_deref(),
-                        )
-                        .await?;
+            // Once services are stopped, always try to bring them back after
+            // the machine step, even when it failed, as long as the machine is
+            // running; report both failures.
+            let result: anyhow::Result<Option<enclo::local_container::Endpoint>> = async {
+                if operation == "recreate" {
+                    return Ok(Some(machine.recreate(force).await?));
                 }
-                println!("{}", serde_json::to_string_pretty(&endpoint)?);
-                return Ok(());
+                if operation == "stop" || operation == "restart" {
+                    machine.stop().await?;
+                }
+                if operation == "start" || operation == "restart" {
+                    Ok(Some(machine.start().await?))
+                } else {
+                    machine.status().await
+                }
             }
-            if operation == "stop" || operation == "restart" {
-                machine.stop().await?;
-            }
-            let status = if operation == "start" || operation == "restart" {
-                Some(machine.start().await?)
-            } else {
-                machine.status().await?
+            .await;
+            // None: nothing to restore, or the host is not running, so starting
+            // services (which would start the host again) is left to the user.
+            let restored = match &services {
+                None => Some(Ok(())),
+                Some(services) => {
+                    let running = match &result {
+                        Ok(endpoint) => endpoint.as_ref().is_some_and(|e| e.running),
+                        Err(_) => machine
+                            .status()
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|e| e.running),
+                    };
+                    if running {
+                        Some(
+                            services
+                                .restore(
+                                    runtime_dir.as_deref(),
+                                    &config_dir(),
+                                    cli.state_dir.as_deref(),
+                                )
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
             };
-            if let Some(services) = &services {
-                services
-                    .restore(
-                        runtime_dir.as_deref(),
-                        &config_dir(),
-                        cli.state_dir.as_deref(),
-                    )
-                    .await?;
+            match (result, restored) {
+                (Ok(status), Some(Ok(()))) => {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                    Ok(())
+                }
+                (Ok(status), Some(Err(error))) => {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                    Err(error.context(format!(
+                        "host {operation} succeeded, but restoring its connection services failed"
+                    )))
+                }
+                (Ok(status), None) => {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                    Ok(())
+                }
+                (Err(error), Some(Ok(()))) => Err(error),
+                (Err(error), Some(Err(restore))) => Err(anyhow::anyhow!(
+                    "host {operation} failed: {error:#}\nrestoring its connection services also failed: {restore:#}"
+                )),
+                (Err(error), None) => Err(anyhow::anyhow!(
+                    "host {operation} failed: {error:#}\nConnection services stopped for this operation, if any, were not restarted because the host is not running; start them with enclo connections start NAME once it is"
+                )),
             }
-            println!("{}", serde_json::to_string_pretty(&status)?);
-            Ok(())
         }
         Command::Connections {
             profile,
@@ -597,8 +647,12 @@ async fn main() -> Result<()> {
                 }
                 SessionAction::Stop { id: Some(id), .. } => registry.stop(&id).await?,
                 SessionAction::Stop { all: true, .. } => {
-                    let mut errors = Vec::new();
-                    for session in registry.list().await? {
+                    let (sessions, unreadable) = registry.list_detailed().await?;
+                    let mut errors: Vec<_> = unreadable
+                        .into_iter()
+                        .map(|(id, error)| format!("{id}: owner did not answer: {error}"))
+                        .collect();
+                    for session in sessions {
                         if let Err(error) = registry.stop(&session.id).await {
                             errors.push(format!("{}: {error:#}", session.id));
                         }

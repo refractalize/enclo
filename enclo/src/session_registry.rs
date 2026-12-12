@@ -21,6 +21,44 @@ pub struct SessionInfo {
     pub target: String,
     pub owner_pid: u32,
     pub started_at: u64,
+    /// OpenSSH config file the session's target was resolved with, if any.
+    /// Lets host lifecycle checks resolve aliases (`ssh -G`) exactly as the
+    /// session did. Absent for owners that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_config: Option<PathBuf>,
+}
+
+/// A registry entry whose owner could not be queried: it timed out, answered
+/// with invalid data, or the registry itself could not be read. Its target is
+/// unknown, so callers must not assume it is inactive.
+#[derive(Debug, Serialize)]
+pub struct UnreadableSession {
+    pub connection: String,
+    /// Absent when the connection's whole registry could not be read.
+    pub id: Option<String>,
+    pub error: String,
+}
+impl std::fmt::Display for UnreadableSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.id {
+            Some(id) => write!(f, "sessions/{}/{id}: {}", self.connection, self.error),
+            None => write!(f, "sessions/{}: {}", self.connection, self.error),
+        }
+    }
+}
+
+/// Live sessions plus the entries that could not be confirmed either way.
+#[derive(Default)]
+pub struct Listing {
+    pub sessions: Vec<ConnectionSession>,
+    pub unreadable: Vec<UnreadableSession>,
+}
+impl Listing {
+    fn warn(&self) {
+        for entry in &self.unreadable {
+            eprintln!("Warning: could not query session owner: {entry}");
+        }
+    }
 }
 
 pub struct Registry {
@@ -46,6 +84,14 @@ impl Registry {
         Ok(self.dir.join(id))
     }
     pub fn register(&self, target: String) -> Result<Registration> {
+        self.register_with_config(target, None)
+    }
+    /// Register a session, recording the OpenSSH config its target used.
+    pub fn register_with_config(
+        &self,
+        target: String,
+        ssh_config: Option<PathBuf>,
+    ) -> Result<Registration> {
         crate::connection_runtime::prepare(self.dir.parent().unwrap())?;
         match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
             Ok(()) => (),
@@ -69,21 +115,34 @@ impl Registry {
                 target,
                 owner_pid: std::process::id(),
                 started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                ssh_config,
             },
         })
     }
+    /// Live sessions; entries whose owner could not be queried are skipped
+    /// with a warning on stderr. Use [`Registry::list_detailed`] to act on them.
     pub async fn list(&self) -> Result<Vec<SessionInfo>> {
+        let (sessions, unreadable) = self.list_detailed().await?;
+        for (id, error) in unreadable {
+            eprintln!("Warning: could not query session owner {id}: {error}");
+        }
+        Ok(sessions)
+    }
+    /// Live sessions and, separately, `(id, error)` for each entry whose owner
+    /// did not answer correctly. One slow or broken owner never hides the others.
+    pub async fn list_detailed(&self) -> Result<(Vec<SessionInfo>, Vec<(String, String)>)> {
         match self.validate_dir() {
             Ok(()) => (),
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(Vec::new())
+                return Ok(Default::default())
             }
             Err(e) => return Err(e),
         }
         let mut sessions = Vec::new();
+        let mut unreadable = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
@@ -94,11 +153,11 @@ impl Registry {
             }
             match self.request(&id, b'I').await {
                 Ok(bytes) if bytes.is_empty() => (),
-                Ok(bytes) => {
-                    let info: SessionInfo = serde_json::from_slice(&bytes)?;
-                    ensure!(info.id == id, "session identity mismatch");
-                    sessions.push(info);
-                }
+                Ok(bytes) => match serde_json::from_slice::<SessionInfo>(&bytes) {
+                    Ok(info) if info.id == id => sessions.push(info),
+                    Ok(_) => unreadable.push((id, "session identity mismatch".into())),
+                    Err(error) => unreadable.push((id, format!("invalid session status: {error}"))),
+                },
                 // A killed owner can leave a socket inode behind. Never infer
                 // liveness from it or use its recorded PID to signal anything.
                 Err(e)
@@ -111,11 +170,12 @@ impl Registry {
                                 | std::io::ErrorKind::UnexpectedEof
                         )
                     }) => {}
-                Err(e) => return Err(e.context(format!("query session {id}"))),
+                Err(e) => unreadable.push((id, format!("{e:#}"))),
             }
         }
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(sessions)
+        unreadable.sort();
+        Ok((sessions, unreadable))
     }
     pub async fn stop(&self, id: &str) -> Result<()> {
         self.validate_dir()?;
@@ -151,32 +211,75 @@ pub struct ConnectionSession {
     pub session: SessionInfo,
 }
 
+/// Live sessions of every connection; unreadable entries are skipped with a
+/// warning on stderr. Use [`list_all_detailed`] where they matter.
 pub async fn list_all(root: Option<&Path>) -> Result<Vec<ConnectionSession>> {
-    let mut result = Vec::new();
+    let listing = list_all_detailed(root).await?;
+    listing.warn();
+    Ok(listing.sessions)
+}
+
+/// Every connection's live sessions plus the entries that could not be read.
+/// Fails only when the runtime directory itself cannot be enumerated.
+pub async fn list_all_detailed(root: Option<&Path>) -> Result<Listing> {
+    let mut listing = Listing::default();
     for name in crate::connection_runtime::discover(root)? {
         let profile = PathBuf::from(format!("{name}.toml"));
-        for session in Registry::resolve(&profile, root)?.list().await? {
-            result.push(ConnectionSession {
+        let result = match Registry::resolve(&profile, root) {
+            Ok(registry) => registry.list_detailed().await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok((sessions, unreadable)) => {
+                listing
+                    .sessions
+                    .extend(sessions.into_iter().map(|session| ConnectionSession {
+                        connection: name.clone(),
+                        session,
+                    }));
+                listing
+                    .unreadable
+                    .extend(unreadable.into_iter().map(|(id, error)| UnreadableSession {
+                        connection: name.clone(),
+                        id: Some(id),
+                        error,
+                    }));
+            }
+            Err(error) => listing.unreadable.push(UnreadableSession {
                 connection: name.clone(),
-                session,
-            });
+                id: None,
+                error: format!("{error:#}"),
+            }),
         }
     }
-    Ok(result)
+    Ok(listing)
 }
 
 pub async fn stop_by_id(id: &str, root: Option<&Path>) -> Result<()> {
     ensure!(valid_id(id), "invalid session ID");
-    let found: Vec<_> = list_all(root)
-        .await?
+    let listing = list_all_detailed(root).await?;
+    if let Some(entry) = listing
+        .unreadable
+        .iter()
+        .find(|entry| entry.id.as_deref() == Some(id))
+    {
+        anyhow::bail!("session owner did not answer: {entry}");
+    }
+    let found: Vec<_> = listing
+        .sessions
         .into_iter()
         .filter(|s| s.session.id == id)
         .collect();
-    ensure!(
-        found.len() == 1,
-        "expected one live session for ID {id}, found {}",
-        found.len()
-    );
+    if found.len() != 1 {
+        let mut message = format!(
+            "expected one live session for ID {id}, found {}",
+            found.len()
+        );
+        for entry in &listing.unreadable {
+            message.push_str(&format!("\nunreadable: {entry}"));
+        }
+        anyhow::bail!(message);
+    }
     let profile = PathBuf::from(format!("{}.toml", found[0].connection));
     Registry::resolve(&profile, root)?.stop(id).await
 }

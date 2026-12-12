@@ -133,7 +133,7 @@ impl LocalContainer {
             config.container.init.command.is_some(),
             "no container.init.command is configured"
         );
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let value = self
             .inspect()
             .await?

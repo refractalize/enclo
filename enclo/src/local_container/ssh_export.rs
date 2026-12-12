@@ -34,7 +34,7 @@ impl LocalContainer {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
             "SSH host alias must contain only letters, numbers, dots, underscores or hyphens"
         );
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let endpoint = self
             .status()
             .await?
@@ -111,6 +111,34 @@ impl LocalContainer {
     }
 }
 
+impl LocalContainer {
+    /// Aliases of the blocks `host export --add` manages for this host in
+    /// ~/.ssh/config (lowercase, as recorded in the markers). Best effort:
+    /// an unreadable or missing config has none.
+    pub fn exported_aliases(&self) -> Vec<String> {
+        let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        let Ok(text) = fs::read_to_string(PathBuf::from(home).join(".ssh/config")) else {
+            return Vec::new();
+        };
+        managed_aliases(&text, &format!("{}/{}", self.scope, self.name))
+    }
+}
+
+fn managed_aliases(text: &str, owner: &str) -> Vec<String> {
+    let prefix = format!("# BEGIN enclo {owner} ");
+    let mut aliases: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix(&prefix))
+        .filter(|alias| !alias.is_empty() && !alias.contains(char::is_whitespace))
+        .map(str::to_owned)
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
 fn update_config(original: &str, owner: &str, alias: &str, stanza: &str) -> Result<String> {
     // One block per machine and alias. Never replace a block owned by another
     // config root or an unmanaged explicit Host entry.
@@ -141,7 +169,7 @@ fn update_config(original: &str, owner: &str, alias: &str, stanza: &str) -> Resu
         let mut words = normalized.split_whitespace();
         if words.next().is_some_and(|w| w.eq_ignore_ascii_case("host")) {
             ensure!(!words.take_while(|w| !w.starts_with('#')).any(|w| w.trim_matches('"').eq_ignore_ascii_case(alias)),
-                "SSH alias {alias} already exists outside this container's managed block; choose another --host");
+                "SSH alias {alias} already exists outside this container's managed block; choose another --ssh-alias");
         }
     }
     // Specific options must precede Host * defaults (OpenSSH takes first values).
@@ -185,6 +213,12 @@ mod tests {
         assert!(changed.ends_with(original));
         assert!(update_config(&first, "other/dev", "enclo-dev", "").is_err());
         assert!(update_config("Host ENClO-dev\n", "scope/dev", "enclo-dev", "").is_err());
+        assert_eq!(
+            managed_aliases(&changed, "scope/dev"),
+            vec!["enclo-dev".to_owned()]
+        );
+        assert!(managed_aliases(&changed, "scope/de").is_empty());
+        assert!(managed_aliases(&changed, "other/dev").is_empty());
         assert!(update_config(
             "# BEGIN enclo scope/dev enclo-dev\n",
             "scope/dev",
