@@ -51,22 +51,31 @@ pub fn run(name: &str, args: &[OsString]) -> Result<()> {
     })?;
     let mut cmd = Command::new(&real);
     cmd.arg0(name).args(args);
-    // An unavailable connection is worth a warning; the program still runs so
-    // offline use keeps working.
-    let proxied = match services::load_settings(None) {
-        Ok(Some(settings)) => settings.shims.iter().any(|s| s == name),
+    // Decide first: a program that is not proxied runs with the environment it
+    // was given, untouched. An unavailable connection is worth a warning; the
+    // program still runs so offline use keeps working.
+    let proxy = match services::select_for_shim(name) {
         // Session environments without an installation carry the proxy directly.
-        Ok(None) => true,
+        Ok(services::ShimSelection::Environment) => Some(std::env::var_os("ENCLO_PROXY")),
+        Ok(services::ShimSelection::Connection(settings)) => {
+            services::apply(&settings, &mut cmd);
+            Some(settings.env.get("ENCLO_PROXY").map(OsString::from))
+        }
+        Ok(services::ShimSelection::Unlisted) => None,
         Err(error) => {
             eprintln!("enclo {name}: {error:#}; running {name} without the enclo proxy");
-            false
+            None
         }
     };
-    if let Some(proxy) = std::env::var_os("ENCLO_PROXY").filter(|v| proxied && !v.is_empty()) {
+    if let Some(proxy) = proxy.flatten().filter(|v| !v.is_empty()) {
         for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             cmd.env(var, &proxy);
         }
-        cmd.env("NO_PROXY", "").env("no_proxy", "");
+        let no_proxy = no_proxy(
+            std::env::var_os("NO_PROXY").as_deref(),
+            std::env::var_os("no_proxy").as_deref(),
+        );
+        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
         if name == "gh" && gh_needs_placeholder(|var| std::env::var_os(var), &gh_config_dir()) {
             cmd.env("GH_TOKEN", GH_PLACEHOLDER_TOKEN);
         }
@@ -89,6 +98,29 @@ pub fn find_real(name: &str, path: &OsStr, this: &Path) -> Option<PathBuf> {
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
                 && candidate.canonicalize().is_ok_and(|c| c != this)
         })
+}
+
+/// Loopback addresses always bypass the proxy.
+const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// The user's own `NO_PROXY` and `no_proxy` entries, combined, with loopback
+/// addresses added when missing.
+pub fn no_proxy(upper: Option<&OsStr>, lower: Option<&OsStr>) -> OsString {
+    let mut entries: Vec<String> = Vec::new();
+    for value in [upper, lower].into_iter().flatten() {
+        for entry in value.to_string_lossy().split(',') {
+            let entry = entry.trim();
+            if !entry.is_empty() && !entries.iter().any(|e| e == entry) {
+                entries.push(entry.to_owned());
+            }
+        }
+    }
+    for entry in LOOPBACK {
+        if !entries.iter().any(|e| e == entry) {
+            entries.push(entry.to_owned());
+        }
+    }
+    entries.join(",").into()
 }
 
 fn gh_config_dir() -> PathBuf {
@@ -178,6 +210,22 @@ mod tests {
         assert_eq!(
             find_real("gh", &path, Path::new("/nonexistent/enclo")),
             None
+        );
+    }
+
+    #[test]
+    fn no_proxy_keeps_user_entries_and_adds_loopback() {
+        assert_eq!(no_proxy(None, None), "localhost,127.0.0.1,::1");
+        assert_eq!(
+            no_proxy(
+                Some("github.com, .corp".as_ref()),
+                Some("github.com,::1".as_ref())
+            ),
+            "github.com,.corp,::1,localhost,127.0.0.1"
+        );
+        assert_eq!(
+            no_proxy(Some("".as_ref()), Some("127.0.0.1,localhost".as_ref())),
+            "127.0.0.1,localhost,::1"
         );
     }
 

@@ -2,10 +2,6 @@ use crate::util;
 use enclo_backend_protocol::{unix_client, ResponseResult};
 use std::{collections::HashMap, path::Path, path::PathBuf};
 
-fn silent_error() -> ! {
-    std::process::exit(1);
-}
-
 /// Fetch secrets from the daemon and return them as a name→value map.
 pub async fn fetch(
     socket_path: &Path,
@@ -26,7 +22,14 @@ pub async fn fetch(
                 results.insert(name.clone(), value);
             }
             ResponseResult::NotFound => anyhow::bail!("secret '{}' not found", name),
-            ResponseResult::Error { .. } => silent_error(),
+            // The provider's diagnostic stays on the host: it can contain
+            // sensitive details. Say which secret failed and where to look.
+            ResponseResult::Error { .. } => {
+                eprintln!(
+                    "enclo: secret '{name}' could not be retrieved; the host's secrets service reported an error"
+                );
+                std::process::exit(1);
+            }
         }
     }
 

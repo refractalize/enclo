@@ -7,11 +7,32 @@ use std::{
 fn command(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo-container-client"));
     cmd.env("HOME", home);
-    for name in ["ENCLO_CONNECTION", "ENCLO_PROXY", "ENCLO_SECRETS_SOCKET"] {
+    for name in CLEARED {
         cmd.env_remove(name);
     }
     cmd
 }
+/// Variables of the test's own environment that would change the client's
+/// behavior or the fixtures' output.
+const CLEARED: &[&str] = &[
+    "ENCLO_CONNECTION",
+    "ENCLO_PROXY",
+    "ENCLO_SECRETS_SOCKET",
+    "ENCLO_WEB_SOCKET",
+    "ENCLO_TUNNEL_SOCKET",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+];
 fn install(
     home: &std::path::Path,
     name: &str,
@@ -34,6 +55,14 @@ fn install_with(
     directories: &[&str],
     shims: &[&str],
 ) -> std::process::Output {
+    let settings = serde_json::json!({"generation":generation,"env":{"ENCLO_PROXY":format!("http://fixture-{name}@127.0.0.1:18080")}, "skill_directories": directories, "shims": shims});
+    install_json(home, name, &settings)
+}
+fn install_json(
+    home: &std::path::Path,
+    name: &str,
+    settings: &serde_json::Value,
+) -> std::process::Output {
     let mut child = command(home)
         .args(["service-install", name])
         .stdin(Stdio::piped())
@@ -41,7 +70,6 @@ fn install_with(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let settings = serde_json::json!({"generation":generation,"env":{"ENCLO_PROXY":format!("http://fixture-{name}@127.0.0.1:18080")}, "skill_directories": directories, "shims": shims});
     child
         .stdin
         .take()
@@ -54,6 +82,7 @@ fn install_with(
 fn generation() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("enclo-svc.")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap()
 }
@@ -225,10 +254,12 @@ fn installed_client_discovers_selects_refreshes_and_withdraws_settings() {
     let home = tempfile::tempdir().unwrap();
     let a = tempfile::Builder::new()
         .prefix("enclo-svc.")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
     let b = tempfile::Builder::new()
         .prefix("enclo-svc.")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
     assert!(install(home.path(), "work", a.path()).status.success());
@@ -301,6 +332,7 @@ fn installer_preserves_unmanaged_client_and_rejects_unsafe_settings() {
     fs::write(&binary, "user's executable").unwrap();
     let generation = tempfile::Builder::new()
         .prefix("enclo-svc.")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
     let rejected = install(home.path(), "work", generation.path());
@@ -317,6 +349,7 @@ fn component_commands_use_the_selected_generation_and_preserve_arguments() {
     let generation = generation();
     let commands = generation.path().join("commands");
     fs::create_dir(&commands).unwrap();
+    fs::set_permissions(&commands, fs::Permissions::from_mode(0o700)).unwrap();
     let executable = commands.join("enclo-example");
     fs::write(&executable, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n").unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -384,20 +417,12 @@ fn installed_gh_shim_runs_the_real_gh_through_the_active_proxy() {
     let path = format!("{}:{}:/usr/bin:/bin", bin.display(), real.path().display());
     let run = |extra: &[(&str, &str)]| {
         let mut cmd = Command::new(bin.join("gh"));
+        for name in CLEARED {
+            cmd.env_remove(name);
+        }
         cmd.env("HOME", home.path())
             .env("PATH", &path)
             .env("NO_PROXY", "github.com");
-        for name in [
-            "ENCLO_CONNECTION",
-            "ENCLO_PROXY",
-            "ENCLO_SECRETS_SOCKET",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GH_CONFIG_DIR",
-            "XDG_CONFIG_HOME",
-        ] {
-            cmd.env_remove(name);
-        }
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -416,7 +441,7 @@ fn installed_gh_shim_runs_the_real_gh_through_the_active_proxy() {
     let proxy = "http://fixture-work@127.0.0.1:18080";
     assert_eq!(
         out,
-        format!("arg=<api>\narg=<two words>\narg=<>\nproxy={proxy}\nhttps={proxy}\nno_proxy=\ntoken=enclo-proxy-placeholder\n")
+        format!("arg=<api>\narg=<two words>\narg=<>\nproxy={proxy}\nhttps={proxy}\nno_proxy=github.com,localhost,127.0.0.1,::1\ntoken=enclo-proxy-placeholder\n")
     );
     assert_eq!(err, "");
     // An existing gh login is left in charge.
@@ -517,19 +542,24 @@ fn shim_runs_unlisted_programs_without_the_proxy() {
     let program = real.path().join("curl-test");
     fs::write(
         &program,
-        "#!/bin/sh\nprintf 'proxy=%s\\n' \"$HTTPS_PROXY\"\n",
+        "#!/bin/sh\nprintf 'proxy=%s\\nca=%s\\nno_proxy=%s\\n' \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\" \"$NO_PROXY\"\n",
     )
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(bin.join("curl-test"))
+    let mut cmd = Command::new(bin.join("curl-test"));
+    for name in CLEARED {
+        cmd.env_remove(name);
+    }
+    // The user's own proxy and CA settings reach an unproxied program intact.
+    let output = cmd
         .env("HOME", home.path())
         .env(
             "PATH",
             format!("{}:{}", bin.display(), real.path().display()),
         )
-        .env_remove("ENCLO_PROXY")
-        .env_remove("ENCLO_CONNECTION")
-        .env_remove("HTTPS_PROXY")
+        .env("HTTPS_PROXY", "http://user-proxy:3128")
+        .env("SSL_CERT_FILE", "/user/ca.pem")
+        .env("NO_PROXY", "internal")
         .output()
         .unwrap();
     assert!(
@@ -537,5 +567,312 @@ fn shim_runs_unlisted_programs_without_the_proxy() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"proxy=\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "proxy=http://user-proxy:3128\nca=/user/ca.pem\nno_proxy=internal\n"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+fn euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// A real program on PATH after the shims that prints the proxy it was given.
+fn proxy_printer(dir: &std::path::Path, name: &str) {
+    let program = dir.join(name);
+    fs::write(
+        &program,
+        "#!/bin/sh\nprintf 'proxy=%s\\nca=%s\\n' \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn run_shim(
+    home: &std::path::Path,
+    real: &std::path::Path,
+    name: &str,
+    extra: &[(&str, &str)],
+) -> (String, String) {
+    let bin = home.join(".local/bin");
+    let mut cmd = Command::new(bin.join(name));
+    for var in CLEARED {
+        cmd.env_remove(var);
+    }
+    cmd.env("HOME", home)
+        .env("PATH", format!("{}:{}", bin.display(), real.display()));
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn shim_uses_the_one_active_connection_that_lists_the_program() {
+    let home = tempfile::tempdir().unwrap();
+    let (a, b) = (generation(), generation());
+    let ca = b.path().join("ca-bundle.pem");
+    assert!(
+        install_with(home.path(), "work", a.path(), &[], &["gh", "uv"])
+            .status
+            .success()
+    );
+    let other = serde_json::json!({
+        "generation": b.path(),
+        "env": {
+            "ENCLO_PROXY": "http://fixture-other@127.0.0.1:18081",
+            "SSL_CERT_FILE": ca,
+        },
+        "shims": ["npm", "uv"],
+    });
+    let result = install_json(home.path(), "other", &other);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let real = tempfile::tempdir().unwrap();
+    for name in ["gh", "npm", "uv"] {
+        proxy_printer(real.path(), name);
+    }
+    let user = [("SSL_CERT_FILE", "/user/ca.pem")];
+    let (out, err) = run_shim(home.path(), real.path(), "gh", &user);
+    // work publishes no CA bundle, so the user's is withdrawn for its proxy.
+    assert_eq!(out, "proxy=http://fixture-work@127.0.0.1:18080\nca=\n");
+    assert_eq!(err, "");
+    let (out, err) = run_shim(home.path(), real.path(), "npm", &user);
+    assert_eq!(
+        out,
+        format!(
+            "proxy=http://fixture-other@127.0.0.1:18081\nca={}\n",
+            ca.display()
+        )
+    );
+    assert_eq!(err, "");
+    // Two connections list uv: ambiguous, so it runs unchanged with a warning.
+    let (out, err) = run_shim(home.path(), real.path(), "uv", &user);
+    assert_eq!(out, "proxy=\nca=/user/ca.pem\n");
+    assert!(err.contains("multiple active connections shim uv"), "{err}");
+    // An explicit selection resolves it.
+    let (out, err) = run_shim(
+        home.path(),
+        real.path(),
+        "uv",
+        &[("ENCLO_CONNECTION", "other")],
+    );
+    assert!(out.starts_with("proxy=http://fixture-other@"), "{out}");
+    assert_eq!(err, "");
+    // A stale connection no longer counts.
+    fs::remove_dir(a.path()).unwrap();
+    let (out, _) = run_shim(home.path(), real.path(), "uv", &[]);
+    assert!(out.starts_with("proxy=http://fixture-other@"), "{out}");
+}
+
+#[test]
+fn installing_skips_another_connections_unreadable_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let (a, b) = (generation(), generation());
+    assert!(install_with(home.path(), "other", b.path(), &[], &["npm"])
+        .status
+        .success());
+    let connections = home.path().join(".local/state/enclo/connections");
+    let broken = connections.join("other/active.json");
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
+    let result = install_with(home.path(), "work", a.path(), &[".agents/skills"], &["gh"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("ignoring unreadable services for connection other"),
+        "{stderr}"
+    );
+    let bin = home.path().join(".local/bin");
+    assert!(fs::read_link(bin.join("gh")).is_ok());
+    // other's programs are unknown while its settings are unreadable, so its
+    // links are kept.
+    assert!(fs::read_link(bin.join("npm")).is_ok());
+    remove(home.path(), "work", a.path());
+    assert!(fs::read_link(bin.join("npm")).is_ok());
+    // The connection being installed must still be readable itself.
+    assert!(!install(home.path(), "other", b.path()).status.success());
+}
+
+/// The client's verdict on a generation: auto-selected and explicitly selected.
+fn selection(home: &std::path::Path) -> (String, String) {
+    let auto = command(home).args(["proxy", "--env"]).output().unwrap();
+    let explicit = command(home)
+        .args(["--connection", "work", "proxy", "--env"])
+        .output()
+        .unwrap();
+    let text = |o: &std::process::Output| {
+        if o.status.success() {
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        } else {
+            String::from_utf8_lossy(&o.stderr).into_owned()
+        }
+    };
+    (text(&auto), text(&explicit))
+}
+
+#[test]
+fn generations_must_be_private_real_directories_owned_by_the_user() {
+    let home = tempfile::tempdir().unwrap();
+    let generation = generation();
+    let path = generation.path();
+    assert!(install(home.path(), "work", path).status.success());
+    let trusted = |home: &std::path::Path| {
+        let (auto, explicit) = selection(home);
+        assert_eq!(
+            auto.contains("fixture-work"),
+            explicit.contains("fixture-work")
+        );
+        auto.contains("fixture-work")
+    };
+    assert!(trusted(home.path()));
+    let (auto, explicit) = {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        selection(home.path())
+    };
+    assert!(auto.contains("no active enclo services"), "{auto}");
+    assert!(
+        explicit.contains("services for work are unavailable"),
+        "{explicit}"
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(trusted(home.path()));
+
+    // The commands directory is held to the same standard.
+    let commands = path.join("commands");
+    fs::create_dir(&commands).unwrap();
+    let example = commands.join("enclo-example");
+    fs::write(&example, "#!/bin/sh\necho ran\n").unwrap();
+    fs::set_permissions(&example, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&commands, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(!trusted(home.path()));
+    let run = command(home.path())
+        .args(["--connection", "work", "example"])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(!String::from_utf8_lossy(&run.stdout).contains("ran"));
+    fs::set_permissions(&commands, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = command(home.path())
+        .args(["--connection", "work", "example"])
+        .output()
+        .unwrap();
+    assert_eq!(run.stdout, b"ran\n");
+    // A symlinked component is not run.
+    fs::rename(&example, path.join("example")).unwrap();
+    std::os::unix::fs::symlink(path.join("example"), &example).unwrap();
+    let run = command(home.path())
+        .args(["--connection", "work", "example"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&run.stderr).contains("does not provide example"));
+    fs::remove_file(&example).unwrap();
+    // A symlinked commands directory is rejected.
+    let elsewhere = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    fs::remove_dir(&commands).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &commands).unwrap();
+    assert!(!trusted(home.path()));
+    fs::remove_file(&commands).unwrap();
+    assert!(trusted(home.path()));
+
+    // A symlink named like a generation, even to a private directory, is not one.
+    let link = std::path::PathBuf::from(format!("{}-link", path.display()));
+    std::os::unix::fs::symlink(path, &link).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    assert!(install(other.path(), "work", &link).status.success());
+    let (auto, explicit) = selection(other.path());
+    fs::remove_file(&link).unwrap();
+    assert!(auto.contains("no active enclo services"), "{auto}");
+    assert!(explicit.contains("unavailable"), "{explicit}");
+
+    // A generation owned by someone else. Only root can create one here.
+    if euid() == 0 {
+        chown(path, 65534, 65534);
+        assert!(!trusted(home.path()));
+        chown(path, 0, 0);
+        assert!(trusted(home.path()));
+    }
+}
+
+fn chown(path: &std::path::Path, uid: u32, gid: u32) {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::lchown(c.as_ptr(), uid, gid) }, 0);
+}
+
+#[test]
+fn installation_accepts_symlinked_and_user_group_writable_directories() {
+    let home = tempfile::tempdir().unwrap();
+    let generation = generation();
+    // ~/.claude managed from a dotfiles tree, as stow or home-manager do.
+    let dotfiles = home.path().join("dotfiles/claude");
+    fs::create_dir_all(&dotfiles).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, home.path().join(".claude")).unwrap();
+    // umask 002 on a user-private-group system.
+    let local = home.path().join(".local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o775)).unwrap();
+    let result = install_skills(home.path(), "work", generation.path(), &[".claude/skills"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(dotfiles.join("skills/enclo/SKILL.md").is_file());
+    remove(home.path(), "work", generation.path());
+    assert!(!dotfiles.join("skills/enclo/SKILL.md").exists());
+
+    // World-writable directories, directly or behind a link, are refused.
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        !install_skills(home.path(), "work", generation.path(), &[".claude/skills"])
+            .status
+            .success()
+    );
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!install(home.path(), "work", generation.path())
+        .status
+        .success());
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(install(home.path(), "work", generation.path())
+        .status
+        .success());
+
+    // Group-writable through another group, or owned by someone else, is
+    // refused. Only root can arrange that here.
+    if euid() == 0 {
+        chown(&local, 0, 65534);
+        assert!(!install(home.path(), "work", generation.path())
+            .status
+            .success());
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(install(home.path(), "work", generation.path())
+            .status
+            .success());
+        chown(&dotfiles, 65534, 65534);
+        assert!(
+            !install_skills(home.path(), "work", generation.path(), &[".claude/skills"])
+                .status
+                .success()
+        );
+    }
 }

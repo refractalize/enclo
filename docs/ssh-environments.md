@@ -424,14 +424,24 @@ a target client. The client also installs itself as
 `~/.local/libexec/enclo/enclo-proxy-shim`, and each listed program gets a link
 `~/.local/bin/NAME -> ../libexec/enclo/enclo-proxy-shim`. The shim takes the
 program name from the link it was run through, finds the next `NAME` on PATH,
-and runs it with the connection's proxy and CA settings.
+and runs it with the connection's proxy and CA settings. Only that program gets
+them: the shim itself never changes its environment. `NO_PROXY`/`no_proxy` keep
+your own entries (both are combined) and always include `localhost`,
+`127.0.0.1` and `::1`.
 
-Links follow the programs that published connections list: reload without a
-program, or stop the last connection listing it, and its link is removed. Only
-links to the shim are managed; a program you installed in `~/.local/bin` under
-the same name is never replaced. A program the selected connection does not
-list, or any program while the connection's services are unavailable, runs
-unchanged (the latter with a warning).
+With `ENCLO_CONNECTION` set, that connection is used. Otherwise the shim uses
+the one active connection that lists the program, so several connections can
+shim different programs. Links follow the programs that published connections
+list: reload without a program, or stop the last connection listing it, and its
+link is removed. Only links to the shim are managed; a program you installed in
+`~/.local/bin` under the same name is never replaced. A program no active
+connection lists runs unchanged, with exactly the environment it was given.
+When no connection's services are available, or several active connections list
+the program, it also runs unchanged, with a warning.
+
+A connection whose published settings cannot be read (wrong owner or mode) does
+not block installing or removing another connection's services: it is skipped
+with a warning, and shim links and skills are left in place while it is.
 
 `gh` gets one addition: when it has no login of its own (`GH_TOKEN`,
 `GITHUB_TOKEN` or `hosts.yml`), it is given a placeholder token for the proxy's
@@ -446,6 +456,17 @@ Stopping services withdraws their settings but leaves the installed client.
 Updates are atomic, and installation refuses to overwrite an unmanaged existing
 `~/.local/bin/enclo`. Generation-specific sockets and CA bundles remain in private
 temporary directories; the stable settings file points to the current generation.
+The client trusts a generation only while its directory, and its `commands`
+directory when present, are real directories (not symlinks) owned by you with
+mode 0700; published socket and CA paths must be files of that directory.
+Otherwise the generation is treated as stopped. Component commands must be
+regular files there.
+
+Installation directories such as `~/.local`, `~/.local/bin` and agent skill
+folders may be symlinks managed by stow or home-manager when the resolved
+directory is owned by you. They may be group-writable only through your primary
+group (user-private-group systems with umask 002); world-writable directories
+and directories owned by others are refused.
 
 ### Agent skill installation
 

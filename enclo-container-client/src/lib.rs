@@ -27,7 +27,8 @@ pub fn registration(action: &impl Serialize, leased: bool, key: &str, service: &
         std::io::stdout().flush()?;
     }
     if leased {
-        reader.read(&mut [0])?;
+        // Any byte or end of file ends the lease.
+        let _ = reader.read(&mut [0])?;
         bail!("{service} lease ended; connection closed");
     }
     Ok(())

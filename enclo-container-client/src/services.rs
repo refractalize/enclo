@@ -40,6 +40,34 @@ fn home() -> Result<PathBuf> {
 fn root() -> Result<PathBuf> {
     Ok(home()?.join(".local/state/enclo"))
 }
+/// The user's primary group from the password database, falling back to the
+/// process's real group.
+fn primary_gid() -> libc::gid_t {
+    let uid = unsafe { libc::geteuid() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc == 0 && !result.is_null() {
+        pwd.pw_gid
+    } else {
+        unsafe { libc::getgid() }
+    }
+}
+/// Whether directory metadata is safe to install into: owned by the user and
+/// writable by nobody else. Private directories also allow no group or other
+/// access. Shared directories may be group-writable only through the user's
+/// primary group (user-private-group systems with umask 002).
+fn safe_directory(m: &fs::Metadata, private: bool) -> bool {
+    let mode = m.mode();
+    m.is_dir()
+        && m.uid() == unsafe { libc::geteuid() }
+        && if private {
+            mode & 0o077 == 0
+        } else {
+            mode & 0o002 == 0 && (mode & 0o020 == 0 || m.gid() == primary_gid())
+        }
+}
 fn directory(path: &Path, private: bool) -> Result<()> {
     match fs::DirBuilder::new()
         .mode(if private { 0o700 } else { 0o755 })
@@ -50,14 +78,40 @@ fn directory(path: &Path, private: bool) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     let m = fs::symlink_metadata(path)?;
-    ensure!(
-        m.is_dir()
-            && m.uid() == unsafe { libc::geteuid() }
-            && m.mode() & if private { 0o077 } else { 0o022 } == 0,
-        "unsafe installation directory: {}",
-        path.display()
-    );
+    // A directory managed elsewhere (stow, home-manager) may be a symlink; its
+    // resolved target must then pass the same checks.
+    let safe = if m.file_type().is_symlink() {
+        fs::canonicalize(path)
+            .and_then(fs::symlink_metadata)
+            .is_ok_and(|target| safe_directory(&target, private))
+    } else {
+        safe_directory(&m, private)
+    };
+    ensure!(safe, "unsafe installation directory: {}", path.display());
     Ok(())
+}
+/// Whether a published generation directory can be trusted: a real directory
+/// (not a symlink) owned by the user with no group or other access, whose
+/// `commands` directory, when present, is the same.
+pub fn trusted_generation(generation: &Path) -> bool {
+    let private = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| {
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
+        })
+    };
+    private(generation)
+        && match fs::symlink_metadata(generation.join("commands")) {
+            Ok(_) => private(&generation.join("commands")),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+}
+/// The component command `enclo-COMMAND` of a trusted generation: a regular
+/// file owned by the user, not a symlink.
+pub fn component(generation: &Path, command: &str) -> Option<PathBuf> {
+    let path = generation.join("commands").join(format!("enclo-{command}"));
+    fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.is_file() && m.uid() == unsafe { libc::geteuid() })
+        .then_some(path)
 }
 fn read(path: &Path) -> Result<Settings> {
     let m = fs::symlink_metadata(path)?;
@@ -91,6 +145,15 @@ fn validate(settings: &Settings) -> Result<()> {
         "invalid service generation directory"
     );
     for (key, value) in &settings.env {
+        // Sockets and CA bundles are files of the generation itself.
+        if !key.contains("PROXY") && !key.contains("proxy") {
+            let path = Path::new(value);
+            ensure!(
+                path.parent() == Some(&settings.generation)
+                    && path.file_name().is_some_and(|n| n != ".."),
+                "service paths must be inside the service generation"
+            );
+        }
         ensure!(
             [
                 "ENCLO_TUNNEL_SOCKET",
@@ -155,7 +218,7 @@ fn live(settings: &Settings) -> bool {
     // ownership while their directory exists rather than stealing an active name.
     settings.env.contains_key("ENCLO_PROXY")
         && !settings.generation.join("secrets.sock").exists()
-        && settings.generation.is_dir()
+        && trusted_generation(&settings.generation)
 }
 pub fn install(name: &str, settings: Settings) -> Result<()> {
     ensure!(name_ok(name), "invalid connection name");
@@ -201,27 +264,39 @@ pub fn install(name: &str, settings: Settings) -> Result<()> {
     )?;
     skills::reconcile(&home, &root, name, Some(&settings))?;
     atomic(&path, &serde_json::to_vec(&settings)?, 0o600)?;
-    reconcile_shims(&home.join(".local/bin"), &root)?;
+    reconcile_shims(&home.join(".local/bin"), &root, name)?;
     Ok(())
 }
 /// Keep `~/.local/bin/NAME -> ../libexec/enclo/enclo-proxy-shim` links for
 /// exactly the programs that some published connection shims. Only links to the
 /// shim are managed; a program the user installed under the same name is never
 /// replaced or removed.
-fn reconcile_shims(bin: &Path, root: &Path) -> Result<()> {
+///
+/// Another connection's unreadable settings are skipped with a warning, as a
+/// stale generation is, rather than blocking `connection`; while any are
+/// skipped, no link is removed, since their programs are unknown.
+fn reconcile_shims(bin: &Path, root: &Path, connection: &str) -> Result<()> {
     let mut wanted = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(root.join("connections"))? {
-        let path = entry?.path().join("active.json");
-        if path.exists() {
-            wanted.extend(read(&path)?.shims);
+    let mut complete = true;
+    for (_, settings) in other_settings(root, connection, true)? {
+        match settings {
+            Some(settings) => wanted.extend(settings.shims),
+            None => complete = false,
         }
+    }
+    let own = root
+        .join("connections")
+        .join(connection)
+        .join("active.json");
+    if own.exists() {
+        wanted.extend(read(&own)?.shims);
     }
     for entry in fs::read_dir(bin)? {
         let entry = entry?;
         let name = entry.file_name();
         let managed =
             fs::read_link(entry.path()).is_ok_and(|t| t == Path::new(crate::shim::LINK_TARGET));
-        if managed && !name.to_str().is_some_and(|n| wanted.contains(n)) {
+        if complete && managed && !name.to_str().is_some_and(|n| wanted.contains(n)) {
             fs::remove_file(entry.path())?;
         }
     }
@@ -232,6 +307,41 @@ fn reconcile_shims(bin: &Path, root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+/// Published settings of every connection other than `connection`. Settings
+/// that cannot be read (wrong owner or mode, invalid contents) are reported
+/// with a warning and returned as `None`, so one broken connection does not
+/// block installing or removing another.
+fn other_settings(
+    root: &Path,
+    connection: &str,
+    warn: bool,
+) -> Result<Vec<(String, Option<Settings>)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root.join("connections"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == connection || !name_ok(&name) {
+            continue;
+        }
+        let path = entry.path().join("active.json");
+        if fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        let settings = directory(&entry.path(), true).and_then(|()| read(&path));
+        match settings {
+            Ok(settings) => found.push((name, Some(settings))),
+            Err(error) => {
+                if warn {
+                    eprintln!(
+                        "enclo: ignoring unreadable services for connection {name}: {error:#}"
+                    );
+                }
+                found.push((name, None));
+            }
+        }
+    }
+    Ok(found)
 }
 pub fn remove(name: &str, generation: &Path) -> Result<()> {
     ensure!(name_ok(name), "invalid connection name");
@@ -245,7 +355,7 @@ pub fn remove(name: &str, generation: &Path) -> Result<()> {
     if path.exists() && read(&path)?.generation == generation {
         skills::reconcile(&home()?, &root, name, None)?;
         fs::remove_file(path)?;
-        reconcile_shims(&home()?.join(".local/bin"), &root)?;
+        reconcile_shims(&home()?.join(".local/bin"), &root, name)?;
     }
     Ok(())
 }
@@ -254,16 +364,117 @@ mod skills;
 pub fn load(selected: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(load_settings(selected)?.map(|settings| settings.generation))
 }
+const MANAGED_ENV: &[&str] = &[
+    "ENCLO_TUNNEL_SOCKET",
+    "ENCLO_WEB_SOCKET",
+    "ENCLO_SECRETS_SOCKET",
+    "ENCLO_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "AWS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+];
 /// Select a connection's published settings and apply its environment.
 pub fn load_settings(selected: Option<&str>) -> Result<Option<Settings>> {
+    let settings = select(selected)?;
+    if let Some(settings) = &settings {
+        for key in MANAGED_ENV {
+            std::env::remove_var(key);
+        }
+        for (key, value) in &settings.env {
+            std::env::set_var(key, value);
+        }
+    }
+    Ok(settings)
+}
+/// Apply a connection's environment to a command rather than this process.
+pub fn apply(settings: &Settings, cmd: &mut std::process::Command) {
+    for key in MANAGED_ENV {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&settings.env);
+}
+/// What a program shim should run with.
+pub enum ShimSelection {
+    /// The explicit legacy environment of a session without an installation.
+    Environment,
+    /// The settings of the connection that applies to the program.
+    Connection(Settings),
+    /// Active connections exist but none lists the program.
+    Unlisted,
+}
+/// Select the connection a shimmed `program` runs through, without changing
+/// this process's environment. `ENCLO_CONNECTION` selects explicitly;
+/// otherwise the one active connection that lists the program is used.
+pub fn select_for_shim(program: &str) -> Result<ShimSelection> {
+    if std::env::var_os("ENCLO_CONNECTION").is_some() {
+        return Ok(match select(None)? {
+            None => ShimSelection::Environment,
+            Some(s) if s.shims.iter().any(|p| p == program) => ShimSelection::Connection(s),
+            Some(_) => ShimSelection::Unlisted,
+        });
+    }
+    if legacy_environment() {
+        return Ok(ShimSelection::Environment);
+    }
+    let root = root()?;
+    let connections = root.join("connections");
+    ensure!(
+        connections.exists(),
+        "no active enclo services; start services on the host"
+    );
+    directory(&root, true)?;
+    directory(&connections, true)?;
+    let active = active(&connections)?;
+    ensure!(
+        !active.is_empty(),
+        "no active enclo services; start services on the host"
+    );
+    let mut listing: Vec<_> = active
+        .into_iter()
+        .filter(|(_, s)| s.shims.iter().any(|p| p == program))
+        .collect();
+    ensure!(
+        listing.len() <= 1,
+        "multiple active connections shim {program}; select one with ENCLO_CONNECTION"
+    );
+    Ok(listing.pop().map_or(ShimSelection::Unlisted, |(_, s)| {
+        ShimSelection::Connection(s)
+    }))
+}
+fn legacy_environment() -> bool {
+    std::env::var_os("ENCLO_SECRETS_SOCKET").is_some() || std::env::var_os("ENCLO_PROXY").is_some()
+}
+/// Connections whose published generation is present and trusted.
+fn active(connections: &Path) -> Result<Vec<(String, Settings)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(connections)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name_ok(&name) && entry.path().join("active.json").exists() {
+            directory(&entry.path(), true)?;
+            let settings = read(&entry.path().join("active.json"))?;
+            if trusted_generation(&settings.generation) {
+                found.push((name, settings));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+/// Select a connection's published settings without applying them.
+fn select(selected: Option<&str>) -> Result<Option<Settings>> {
     let selected = selected
         .map(str::to_owned)
         .or_else(|| std::env::var("ENCLO_CONNECTION").ok());
     // Explicit legacy environments remain supported without an installation.
-    if selected.is_none()
-        && (std::env::var_os("ENCLO_SECRETS_SOCKET").is_some()
-            || std::env::var_os("ENCLO_PROXY").is_some())
-    {
+    if selected.is_none() && legacy_environment() {
         return Ok(None);
     }
     let root = root()?;
@@ -277,26 +488,16 @@ pub fn load_settings(selected: Option<&str>) -> Result<Option<Settings>> {
         ensure!(name_ok(&name), "invalid connection name");
         name
     } else {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&connections)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name_ok(&name) && entry.path().join("active.json").exists() {
-                directory(&entry.path(), true)?;
-                if read(&entry.path().join("active.json"))?.generation.is_dir() {
-                    names.push(name);
-                }
-            }
-        }
+        let mut active = active(&connections)?;
         ensure!(
-            !names.is_empty(),
+            !active.is_empty(),
             "no active enclo services; start services on the host"
         );
         ensure!(
-            names.len() == 1,
+            active.len() == 1,
             "multiple active connections; select one with --connection NAME or ENCLO_CONNECTION"
         );
-        names.remove(0)
+        return Ok(active.pop().map(|(_, settings)| settings));
     };
     let dir = connections.join(&name);
     directory(&dir, true)?;
@@ -304,29 +505,8 @@ pub fn load_settings(selected: Option<&str>) -> Result<Option<Settings>> {
         format!("services for {name} are unavailable; start services on the host")
     })?;
     ensure!(
-        settings.generation.is_dir(),
+        trusted_generation(&settings.generation),
         "services for {name} are unavailable; restart services on the host"
     );
-    for key in [
-        "ENCLO_TUNNEL_SOCKET",
-        "ENCLO_WEB_SOCKET",
-        "ENCLO_SECRETS_SOCKET",
-        "ENCLO_PROXY",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-        "GIT_SSL_CAINFO",
-        "AWS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-    ] {
-        std::env::remove_var(key);
-    }
-    for (key, value) in &settings.env {
-        std::env::set_var(key, value);
-    }
     Ok(Some(settings))
 }

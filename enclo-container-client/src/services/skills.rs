@@ -51,19 +51,15 @@ fn reconcile_skill(
         }
     };
     let mut desired = BTreeSet::new();
-    for entry in fs::read_dir(root.join("connections"))? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == connection || !name_ok(&name) {
-            continue;
-        }
-        directory(&entry.path(), true)?;
-        let path = entry.path().join("active.json");
-        if path.exists() {
-            let settings = read(&path)?;
-            if enabled(&settings) {
-                desired.extend(settings.skill_directories);
-            }
+    // Unreadable settings of another connection are skipped (reconciling shims warns);
+    // their destinations are unknown, so every owned destination is then left
+    // in place as if that connection still wanted it.
+    let mut complete = true;
+    for (_, settings) in other_settings(root, connection, false)? {
+        match settings {
+            Some(settings) if enabled(&settings) => desired.extend(settings.skill_directories),
+            Some(_) => (),
+            None => complete = false,
         }
     }
     let requested: BTreeSet<_> = replacement
@@ -90,6 +86,9 @@ fn reconcile_skill(
         owned.keys().all(|p| ROOTS.contains(&p.as_str())),
         "invalid agent skill manifest directory"
     );
+    if !complete {
+        desired.extend(owned.keys().filter(|p| !requested.contains(*p)).cloned());
+    }
 
     // Preflight every destination before changing any skill. Never adopt a
     // pre-existing file merely because its content happens to match ours.

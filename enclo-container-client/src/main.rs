@@ -195,9 +195,11 @@ async fn main() -> anyhow::Result<()> {
             Err(_) if help && selector.is_none() => None,
             result => result?,
         };
-        if let Some(directory) = generation
-            .map(|p| p.join("commands"))
-            .filter(|p| p.is_dir())
+        // Selection only returns generations that are private to this user,
+        // including their commands directory when present.
+        if let Some((generation, directory)) = generation
+            .map(|p| (p.clone(), p.join("commands")))
+            .filter(|(_, p)| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
         {
             if help && words.len() <= 1 {
                 let mut commands = Vec::new();
@@ -229,11 +231,8 @@ async fn main() -> anyhow::Result<()> {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
                 "invalid component command"
             );
-            let path = directory.join(format!("enclo-{command}"));
-            anyhow::ensure!(
-                path.is_file(),
-                "selected connection does not provide {command}"
-            );
+            let path = services::component(&generation, command)
+                .ok_or_else(|| anyhow::anyhow!("selected connection does not provide {command}"))?;
             let mut child = std::process::Command::new(path);
             child.args(&words[1..]);
             if name == "help" {

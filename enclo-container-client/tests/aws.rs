@@ -1,5 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
     os::unix::net::UnixListener,
     process::{Command, Stdio},
 };
@@ -9,6 +10,7 @@ fn aws_uses_selected_connection_and_emits_only_credentials() {
     let home = tempfile::tempdir().unwrap();
     let generation = tempfile::Builder::new()
         .prefix("enclo-svc.")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
     let socket = generation.path().join("secrets.sock");
@@ -52,7 +54,11 @@ fn aws_uses_selected_connection_and_emits_only_credentials() {
             writeln!(stream, "{response}").unwrap();
         }
     });
-    for success in [true, false, false] {
+    for (success, reported) in [
+        (true, ""),
+        (false, "not found"),
+        (false, "could not be retrieved"),
+    ] {
         let result = command()
             .args([
                 "--connection",
@@ -62,7 +68,12 @@ fn aws_uses_selected_connection_and_emits_only_credentials() {
             ])
             .output()
             .unwrap();
-        assert_eq!(result.status.success(), success);
+        assert_eq!(
+            result.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         if success {
             assert_eq!(
                 String::from_utf8_lossy(&result.stdout),
@@ -71,7 +82,9 @@ fn aws_uses_selected_connection_and_emits_only_credentials() {
             assert!(result.stderr.is_empty());
         } else {
             assert!(result.stdout.is_empty());
-            assert!(!String::from_utf8_lossy(&result.stderr).contains("sensitive provider"));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!stderr.contains("sensitive provider"), "{stderr}");
+            assert!(stderr.contains(reported), "{stderr}");
         }
     }
     server.join().unwrap();
