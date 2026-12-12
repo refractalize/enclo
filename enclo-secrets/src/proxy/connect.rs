@@ -18,21 +18,25 @@ pub fn accepted() -> BoxResponse {
         .unwrap()
 }
 
+/// Serves a CONNECT tunnel over `tcp`, an upstream connection already
+/// checked against the destination policy by the caller.
 pub async fn tunnel(
     upgraded: hyper::upgrade::Upgraded,
+    tcp: TcpStream,
     host: String,
     port: u16,
     config: Arc<Config>,
     store: Arc<StoreStack>,
     tls: Arc<TlsState>,
 ) {
-    if let Err(e) = tunnel_inner(upgraded, &host, port, config, store, tls).await {
+    if let Err(e) = tunnel_inner(upgraded, tcp, &host, port, config, store, tls).await {
         tracing::warn!("CONNECT tunnel error for {host}:{port}: {e}");
     }
 }
 
 async fn tunnel_inner(
     upgraded: hyper::upgrade::Upgraded,
+    tcp: TcpStream,
     host: &str,
     port: u16,
     config: Arc<Config>,
@@ -42,7 +46,6 @@ async fn tunnel_inner(
     let acceptor = tls.acceptor_for(host)?;
     let client_tls = acceptor.accept(TokioIo::new(upgraded)).await?;
 
-    let tcp = TcpStream::connect((host, port)).await?;
     let server_name = ServerName::try_from(host.to_string())?;
     let upstream_tls = tls.connector.connect(server_name, tcp).await?;
 
@@ -68,9 +71,35 @@ async fn tunnel_inner(
                 let sender = Arc::clone(&upstream_sender);
 
                 async move {
+                    // The upstream is fixed by the CONNECT authority; a
+                    // different Host could route an injected credential to
+                    // another virtual host on the same server (domain fronting).
+                    if let Err(message) = super::check_host_header(req.headers(), &host, port, 443) {
+                        return Ok::<_, anyhow::Error>(super::error_response(StatusCode::BAD_REQUEST, message));
+                    }
+                    // Servers prefer an absolute-form authority over Host, so
+                    // it must name the tunnel target too; forward origin form.
+                    if let Some(authority) = req.uri().authority() {
+                        if super::dest::normalize_host(authority.host()) != host
+                            || authority.port_u16().unwrap_or(443) != port
+                            || authority.as_str().contains('@')
+                        {
+                            return Ok(super::error_response(
+                                StatusCode::BAD_REQUEST,
+                                "request target does not match tunnel",
+                            ));
+                        }
+                        let origin = req.uri().path_and_query().map_or("/", |pq| pq.as_str()).to_string();
+                        *req.uri_mut() = origin.parse().unwrap_or_else(|_| ::http::Uri::from_static("/"));
+                    }
+                    if !req.headers().contains_key(::http::header::HOST) {
+                        if let Ok(value) = super::host_header_value(&host, port, 443).parse() {
+                            req.headers_mut().insert(::http::header::HOST, value);
+                        }
+                    }
                     let path = req.uri().path().to_string();
                     let method = req.method().clone();
-                    super::inject::inject(
+                    if let Err(e) = super::inject::inject(
                         &host,
                         &path,
                         true,
@@ -80,11 +109,17 @@ async fn tunnel_inner(
                         &store,
                     )
                     .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                    {
+                        tracing::warn!(host = host.as_str(), error = e.as_str(), "credential injection failed");
+                        return Ok(super::error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "credential injection failed",
+                        ));
+                    }
 
                     let resp = forward_upgrade(req, &sender).await?;
                     let (parts, body) = resp.into_parts();
-                    Ok::<_, anyhow::Error>(Response::from_parts(parts, body))
+                    Ok(Response::from_parts(parts, body.boxed()))
                 }
             }),
         )

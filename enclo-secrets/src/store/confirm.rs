@@ -3,6 +3,13 @@ use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 
 type Waiter = (String, oneshot::Sender<Result<(), String>>);
 
+/// Most distinct secret names shown in one pending dialog. Requests for
+/// further names are denied until the dialog is answered, so a flood of
+/// distinct names cannot queue an unbounded prompt.
+pub const MAX_PENDING_NAMES: usize = 16;
+/// Most requests waiting on the next dialog, counting repeated names.
+pub const MAX_PENDING_WAITERS: usize = 256;
+
 struct State {
     /// Accumulating waiters for the next dialog. This may be populated while
     /// another dialog is in progress.
@@ -67,6 +74,11 @@ impl Confirm {
             return Ok(());
         }
 
+        if let Err(error) = super::validate_secret_name(&name) {
+            tracing::warn!(error, "refusing to display unsafe secret name");
+            return Err(error.into());
+        }
+
         let mut state = self.0.state.lock().await;
 
         // Share the visible dialog only when this exact secret was displayed.
@@ -77,6 +89,18 @@ impl Confirm {
         }
 
         // Join the current debounce batch or start a new one.
+        if let Some(batch) = &state.batch {
+            let known = batch.iter().any(|(pending, _)| *pending == name);
+            let distinct = batch
+                .iter()
+                .map(|(pending, _)| pending.as_str())
+                .collect::<HashSet<_>>()
+                .len();
+            if batch.len() >= MAX_PENDING_WAITERS || (!known && distinct >= MAX_PENDING_NAMES) {
+                tracing::warn!(secret = name.as_str(), "too many pending confirmations; denying");
+                return Err("too many pending confirmations".into());
+            }
+        }
         let (tx, rx) = oneshot::channel();
         let is_first = state.batch.is_none();
         state.batch.get_or_insert_with(Vec::new).push((name, tx));
@@ -158,6 +182,47 @@ mod tests {
     fn same_secret_can_share_inflight_approval() {
         let state = state_with_inflight(&["SECRET_A"]);
         assert!(state.inflight_result("SECRET_A").is_some());
+    }
+
+    #[tokio::test]
+    async fn distinct_pending_names_are_bounded() {
+        // A long debounce keeps the batch pending, so no dialog is shown.
+        let confirm = Arc::new(Confirm::new("test", true, 60_000));
+        let mut waiting = Vec::new();
+        for index in 0..MAX_PENDING_NAMES {
+            let confirm = Arc::clone(&confirm);
+            waiting.push(tokio::spawn(async move { confirm.approve(format!("S{index}")).await }));
+        }
+        // Let every task join the batch.
+        while confirm.0.state.lock().await.batch.as_ref().map_or(0, Vec::len) < MAX_PENDING_NAMES {
+            tokio::task::yield_now().await;
+        }
+        let extra = tokio::time::timeout(Duration::from_secs(1), confirm.approve("EXTRA".into()))
+            .await
+            .expect("an excess name must be denied without waiting");
+        assert!(extra.is_err());
+        // A name already in the batch may still join it.
+        let again = Arc::clone(&confirm);
+        let joined = tokio::spawn(async move { again.approve("S0".into()).await });
+        tokio::task::yield_now().await;
+        assert!(!joined.is_finished());
+        for task in waiting {
+            task.abort();
+        }
+        joined.abort();
+    }
+
+    #[tokio::test]
+    async fn unsafe_names_are_never_displayed() {
+        let confirm = Confirm::new("test", true, 60_000);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            confirm.approve("TOKEN?note=%0AAllowed".into()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(confirm.0.state.lock().await.batch.is_none());
     }
 
     #[test]
