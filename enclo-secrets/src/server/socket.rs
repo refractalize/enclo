@@ -4,10 +4,16 @@ use crate::store::StoreStack;
 use enclo_backend_protocol::{codec, Request, Response, ResponseResult};
 use std::{path::PathBuf, sync::Arc};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
     net::{UnixListener, UnixStream},
-    sync::{Notify, RwLock},
+    sync::{Notify, RwLock, Semaphore},
 };
+
+/// Longest request line accepted, including the newline.
+pub const MAX_REQUEST_LINE: usize = 64 * 1024;
+/// Most client connections served at once. Further connections wait in the
+/// listen backlog until a slot frees.
+pub const MAX_CONNECTIONS: usize = 64;
 
 pub fn prepare_private_parent(path: &std::path::Path) -> anyhow::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -54,14 +60,22 @@ pub async fn run(
     }
     tracing::info!("socket listening on {}", socket_path.display());
 
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
+        let permit = tokio::select! {
+            permit = Arc::clone(&slots).acquire_owned() => permit.expect("semaphore never closes"),
+            _ = shutdown.notified() => break,
+        };
         tokio::select! {
             result = listener.accept() => {
                 match result {
                     Ok((stream, _)) => {
                         let store = Arc::clone(&store);
                         let config = Arc::clone(&config);
-                        tokio::spawn(handle_connection(stream, store, config, trusted));
+                        tokio::spawn(async move {
+                            handle_connection(stream, store, config, trusted).await;
+                            drop(permit);
+                        });
                     }
                     Err(e) => {
                         tracing::warn!("socket accept error: {e}");
@@ -89,19 +103,33 @@ async fn handle_connection(
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut writer = BufWriter::new(writer);
-    let mut line = String::new();
+    let mut line = Vec::new();
 
     loop {
         line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        match read_bounded_line(&mut reader, &mut line).await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!(error = %error, "closing socket client");
+                break;
+            }
         }
 
-        let req: Request = match serde_json::from_str(line.trim_end()) {
+        let req: Request = match serde_json::from_slice(line.trim_ascii_end()) {
             Ok(r) => r,
             Err(_) => break,
         };
+
+        if let Err(error) = crate::store::validate_secret_name(&req.name) {
+            tracing::warn!(error, "rejecting malformed secret name");
+            let resp = Response { id: req.id, result: ResponseResult::NotFound };
+            let Ok(bytes) = codec::encode(&resp) else { break };
+            if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+            continue;
+        }
 
         let policy = {
             let cfg = config.read().await;
@@ -165,5 +193,53 @@ async fn handle_connection(
         if writer.flush().await.is_err() {
             break;
         }
+    }
+}
+
+/// Reads one newline-terminated line of at most [`MAX_REQUEST_LINE`] bytes.
+/// Returns `Ok(false)` at a clean end of stream.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let n =
+        (&mut *reader)
+        .take(MAX_REQUEST_LINE as u64)
+        .read_until(b'\n', line)
+        .await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if line.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            if n >= MAX_REQUEST_LINE { "request line too long" } else { "truncated request" },
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn request_lines_are_bounded() {
+        let mut ok = &b"{}\n"[..];
+        let mut line = Vec::new();
+        assert!(read_bounded_line(&mut ok, &mut line).await.unwrap());
+
+        let long = vec![b'a'; MAX_REQUEST_LINE + 10];
+        let mut reader = &long[..];
+        line.clear();
+        let error = read_bounded_line(&mut reader, &mut line).await.unwrap_err();
+        assert_eq!(error.to_string(), "request line too long");
+        assert_eq!(line.len(), MAX_REQUEST_LINE);
+
+        let mut exact = vec![b'a'; MAX_REQUEST_LINE - 1];
+        exact.push(b'\n');
+        let mut reader = &exact[..];
+        line.clear();
+        assert!(read_bounded_line(&mut reader, &mut line).await.unwrap());
     }
 }

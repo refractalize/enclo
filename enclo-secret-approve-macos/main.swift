@@ -7,8 +7,35 @@ guard argv.count >= 3 else {
     exit(2)
 }
 
+// Text that could rearrange the dialog: control characters (newlines
+// included) and invisible or bidirectional formatting characters.
+func isUnsafe(_ text: String) -> Bool {
+    text.unicodeScalars.contains { scalar in
+        CharacterSet.controlCharacters.contains(scalar)
+            || CharacterSet.newlines.contains(scalar)
+            || (0x200B...0x200F).contains(scalar.value)
+            || (0x2028...0x202E).contains(scalar.value)
+            || (0x2060...0x2069).contains(scalar.value)
+            || scalar.value == 0xFEFF
+    }
+}
+
+func refuse(_ reason: String) -> Never {
+    fputs("enclo-secret-approve-macos: \(reason)\n", stderr)
+    exit(2)
+}
+
 let appName = argv[1]
 let secretArgs = argv.dropFirst(2)
+
+// The service rejects such names first; refuse rather than display them in
+// case this helper is run some other way.
+if isUnsafe(appName) { refuse("unsafe application name") }
+for raw in secretArgs {
+    if isUnsafe(raw) || isUnsafe(raw.removingPercentEncoding ?? "") {
+        refuse("unsafe secret name")
+    }
+}
 
 func formatSecret(_ raw: String) -> String {
     guard let qIdx = raw.firstIndex(of: "?") else { return "• \(raw)" }
@@ -18,8 +45,11 @@ func formatSecret(_ raw: String) -> String {
     for pair in query.split(separator: "&") {
         let parts = pair.split(separator: "=", maxSplits: 1)
         let key = parts.first.map(String.init) ?? ""
-        let val = (parts.dropFirst().first.map(String.init) ?? "")
-            .removingPercentEncoding ?? ""
+        let encoded = parts.dropFirst().first.map(String.init) ?? ""
+        // Decoded values never contain line breaks (checked above); keep the
+        // encoded text if it does not decode.
+        var val = encoded.removingPercentEncoding ?? encoded
+        if isUnsafe(val) { val = encoded }
         lines += "\n    \(key): \(val)"
     }
     return lines

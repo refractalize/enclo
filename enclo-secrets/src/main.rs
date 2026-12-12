@@ -17,12 +17,8 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
-    rt::{TokioExecutor, TokioIo},
-};
+use hyper_util::rt::TokioIo;
 use tokio::{
     net::{TcpListener, TcpStream},
     signal::unix::{signal, SignalKind},
@@ -95,6 +91,11 @@ enum Command {
         /// of binding one. Its address replaces --listen and proxy.listen.
         #[arg(long, conflicts_with = "listen")]
         listen_fd: Option<RawFd>,
+
+        /// Name of the connection or instance using this service, shown in
+        /// approval dialogs (control characters are removed).
+        #[arg(long)]
+        approval_label: Option<String>,
     },
 
     /// Generate an Argon2 password hash for proxy authentication.
@@ -178,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::GenerateBasicAuth { username } => cmd_generate_basic_auth(&username),
-        Command::Serve { config, socket, username, password_hash, listen, listen_fd, store_only, store_socket, ready_file } => {
+        Command::Serve { config, socket, username, password_hash, listen, listen_fd, store_only, store_socket, ready_file, approval_label } => {
             let cli_auth = match (username, password_hash) {
                 (Some(username), Some(password_hash)) => {
                     Some(config::ProxyAuthConfig { username, password_hash })
@@ -187,7 +188,8 @@ async fn main() -> anyhow::Result<()> {
             };
             let config_path = config.unwrap_or_else(default_config_path);
             let inherited = listen_fd.map(inherit_listener).transpose()?;
-            run(config_path, socket, cli_auth, listen, inherited, store_only, store_socket, ready_file).await
+            let app_name = approval_app_name(approval_label.as_deref());
+            run(config_path, socket, cli_auth, listen, inherited, store_only, store_socket, ready_file, app_name).await
         }
     }
 }
@@ -206,6 +208,14 @@ fn inherit_listener(fd: RawFd) -> anyhow::Result<std::net::TcpListener> {
         .map_err(|e| anyhow::anyhow!("--listen-fd {fd} is not a TCP socket: {e}"))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+/// The requester name shown in approval dialogs.
+fn approval_app_name(label: Option<&str>) -> String {
+    match label.map(store::sanitize_label).filter(|label| !label.trim().is_empty()) {
+        Some(label) => format!("enclo-secrets ({label})"),
+        None => "enclo-secrets".into(),
+    }
 }
 
 fn default_config_path() -> PathBuf {
@@ -241,6 +251,7 @@ fn cmd_generate_basic_auth(username: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     config_path: PathBuf,
     socket_override: Option<PathBuf>,
@@ -250,6 +261,7 @@ async fn run(
     store_only: bool,
     store_socket: Option<PathBuf>,
     ready_file: Option<PathBuf>,
+    app_name: String,
 ) -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -270,7 +282,7 @@ async fn run(
     let shutdown = Arc::new(Notify::new());
     let store = Arc::new(match store_socket {
         Some(path) => store::StoreStack::remote(path, Arc::clone(&shutdown)).await?,
-        None => store::StoreStack::build(&config.store, Arc::clone(&shutdown), "enclo-secrets")
+        None => store::StoreStack::build(&config.store, Arc::clone(&shutdown), &app_name)
             .await.map_err(|e| anyhow::anyhow!("failed to start store: {e}"))?,
     });
 
@@ -324,8 +336,6 @@ async fn run(
     // --- HTTP listener (proxy) ---
     let mut active_listener: Option<ListenerHandle> = None;
     let mut draining_listeners: Vec<JoinHandle<()>> = Vec::new();
-    let http_client: Arc<Client<HttpConnector, Incoming>> =
-        Arc::new(Client::builder(TokioExecutor::new()).build(HttpConnector::new()));
 
     if let Some((runtime, listener)) = proxy {
         let runtime_state = Arc::new(RwLock::new(Arc::clone(&runtime)));
@@ -338,7 +348,6 @@ async fn run(
         active_listener = Some(start_listener(
             listener,
             Arc::clone(&runtime_state),
-            Arc::clone(&http_client),
             Arc::clone(&shutdown),
         ));
 
@@ -355,7 +364,6 @@ async fn run(
                         &mut active_listener,
                         &mut draining_listeners,
                         &runtime_state,
-                        Arc::clone(&http_client),
                         Arc::clone(&shutdown),
                     ).await {
                         Ok(()) => tracing::info!("config reloaded"),
@@ -422,7 +430,6 @@ async fn reload(
     active_listener: &mut Option<ListenerHandle>,
     draining_listeners: &mut Vec<JoinHandle<()>>,
     runtime_state: &Arc<RwLock<Arc<HttpRuntime>>>,
-    http_client: Arc<Client<HttpConnector, Incoming>>,
     shutdown: Arc<Notify>,
 ) -> anyhow::Result<()> {
     let new_config = Arc::new(config::Config::from_file_with_listen(config_path, listen_override)?);
@@ -454,7 +461,6 @@ async fn reload(
             let new_handle = start_listener(
                 new_tcp,
                 Arc::clone(runtime_state),
-                Arc::clone(&http_client),
                 Arc::clone(&shutdown),
             );
             if let Some(old) = active_listener.replace(new_handle) {
@@ -497,7 +503,6 @@ async fn build_http_runtime(
 fn start_listener(
     listener: TcpListener,
     runtime_state: Arc<RwLock<Arc<HttpRuntime>>>,
-    http_client: Arc<Client<HttpConnector, Incoming>>,
     shutdown: Arc<Notify>,
 ) -> ListenerHandle {
     let addr = listener.local_addr().expect("listener must have local addr");
@@ -512,7 +517,7 @@ fn start_listener(
 
     let task_state = Arc::clone(&state);
     let task = tokio::spawn(async move {
-        run_listener(listener, task_state, runtime_state, http_client, shutdown).await;
+        run_listener(listener, task_state, runtime_state, shutdown).await;
     });
 
     ListenerHandle { state, task }
@@ -522,7 +527,6 @@ async fn run_listener(
     listener: TcpListener,
     state: Arc<ListenerState>,
     runtime_state: Arc<RwLock<Arc<HttpRuntime>>>,
-    http_client: Arc<Client<HttpConnector, Incoming>>,
     shutdown: Arc<Notify>,
 ) {
     loop {
@@ -540,10 +544,9 @@ async fn run_listener(
 
                 let (connection_id, guard) = begin_connection(&state);
                 let runtime_state = Arc::clone(&runtime_state);
-                let http_client = Arc::clone(&http_client);
 
                 let task = tokio::spawn(async move {
-                    handle_http_connection(stream, peer, runtime_state, http_client).await;
+                    handle_http_connection(stream, peer, runtime_state).await;
                     drop(guard);
                 });
                 register_connection_task(&state, connection_id, task.abort_handle());
@@ -574,7 +577,6 @@ async fn handle_http_connection(
     stream: TcpStream,
     peer: std::net::SocketAddr,
     runtime_state: Arc<RwLock<Arc<HttpRuntime>>>,
-    http_client: Arc<Client<HttpConnector, Incoming>>,
 ) {
     let io = TokioIo::new(stream);
     if let Err(e) = hyper::server::conn::http1::Builder::new()
@@ -583,7 +585,6 @@ async fn handle_http_connection(
             io,
             service_fn(move |req| {
                 let runtime_state = Arc::clone(&runtime_state);
-                let http_client = Arc::clone(&http_client);
                 async move {
                     let runtime = runtime_state.read().await.clone();
                     proxy::handle_request(
@@ -591,7 +592,6 @@ async fn handle_http_connection(
                         Arc::clone(&runtime.config),
                         Arc::clone(&runtime.store),
                         Arc::clone(&runtime.tls),
-                        Arc::clone(&http_client),
                         runtime.proxy_auth.clone(),
                     )
                     .await

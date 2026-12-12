@@ -56,14 +56,44 @@ pub struct ProxyConfig {
     pub auth: Option<ProxyAuthConfig>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Permit connections to loopback, link-local, private, CGNAT and other
+    /// non-public addresses. Off by default to prevent the proxy from being
+    /// used to reach services on the host or its network.
+    #[serde(default)]
+    pub allow_private_destinations: bool,
+    /// Host name patterns that may connect to non-public addresses even when
+    /// `allow_private_destinations` is false. Matched case-insensitively
+    /// against the requested host, like rule domains.
+    #[serde(default)]
+    pub private_destination_hosts: Vec<String>,
+}
+
+/// Case-insensitive wildcard host match. `*` matches any sequence, including
+/// dots; `?` matches one character.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    WildMatch::new(&pattern.to_ascii_lowercase()).matches(&host.to_ascii_lowercase())
 }
 
 impl ProxyConfig {
     pub fn match_rule(&self, host: &str) -> Option<&Rule> {
-        self.rules
-            .iter()
-            .find(|r| WildMatch::new(&r.domain).matches(host))
+        self.rules.iter().find(|r| host_matches(&r.domain, host))
     }
+
+    /// Whether `host` may resolve to a non-public address.
+    pub fn private_destination_allowed(&self, host: &str) -> bool {
+        self.allow_private_destinations
+            || self
+                .private_destination_hosts
+                .iter()
+                .any(|pattern| host_matches(pattern, host))
+    }
+}
+
+/// A pattern such as `*github.com` also matches `evilgithub.com`.
+fn has_unanchored_wildcard(pattern: &str) -> bool {
+    pattern
+        .match_indices('*')
+        .any(|(index, _)| !matches!(pattern[index + 1..].chars().next(), None | Some('.') | Some('*')))
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +193,25 @@ impl Config {
             }
         }
 
+        for pattern in self
+            .proxy
+            .rules
+            .iter()
+            .map(|rule| &rule.domain)
+            .chain(&self.proxy.private_destination_hosts)
+        {
+            if pattern.trim().is_empty() {
+                anyhow::bail!("proxy host patterns must not be empty in {}", path.display());
+            }
+            if has_unanchored_wildcard(pattern) {
+                tracing::warn!(
+                    pattern = pattern.as_str(),
+                    "proxy host pattern has '*' not followed by '.'; it also matches unrelated \
+                     domains (e.g. '*github.com' matches 'evilgithub.com'); prefer '*.github.com'"
+                );
+            }
+        }
+
         crate::access::validate(&self.secrets.access)
             .map_err(|error| anyhow::anyhow!("{error} in {}", path.display()))?;
 
@@ -187,4 +236,51 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(domain: &str) -> Rule {
+        Rule {
+            domain: domain.into(),
+            auth: AuthConfig::Bearer { secret: "S".into() },
+        }
+    }
+
+    #[test]
+    fn rule_matching_ignores_case() {
+        let proxy = ProxyConfig {
+            rules: vec![rule("API.GitHub.com"), rule("*.Example.org")],
+            ..Default::default()
+        };
+        assert!(proxy.match_rule("api.github.com").is_some());
+        assert!(proxy.match_rule("API.GITHUB.COM").is_some());
+        assert!(proxy.match_rule("Foo.EXAMPLE.org").is_some());
+        assert!(proxy.match_rule("github.com").is_none());
+        assert!(proxy.match_rule("evilexample.org").is_none());
+    }
+
+    #[test]
+    fn private_destination_allowlist_is_case_insensitive() {
+        let proxy = ProxyConfig {
+            private_destination_hosts: vec!["*.Corp.Internal".into()],
+            ..Default::default()
+        };
+        assert!(proxy.private_destination_allowed("git.CORP.internal"));
+        assert!(!proxy.private_destination_allowed("localhost"));
+        let open = ProxyConfig { allow_private_destinations: true, ..Default::default() };
+        assert!(open.private_destination_allowed("localhost"));
+    }
+
+    #[test]
+    fn unanchored_wildcards_are_detected() {
+        assert!(has_unanchored_wildcard("*github.com"));
+        assert!(has_unanchored_wildcard("eu.*github.com"));
+        assert!(!has_unanchored_wildcard("api*.github.com"));
+        assert!(!has_unanchored_wildcard("*.github.com"));
+        assert!(!has_unanchored_wildcard("github.com"));
+        assert!(!has_unanchored_wildcard("*"));
+    }
 }

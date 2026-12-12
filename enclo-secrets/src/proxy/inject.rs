@@ -14,14 +14,19 @@ pub async fn inject(
     config: &Config,
     store: &Arc<StoreStack>,
 ) -> Result<(), String> {
+    // Credentials are only ever sent inside a TLS session the proxy verified
+    // for `host`; plaintext requests could be observed or redirected.
+    if !tls {
+        return Ok(());
+    }
     let Some(rule) = config.proxy.match_rule(host) else {
         return Ok(());
     };
 
     match &rule.auth {
         AuthConfig::Codex { secret } => {
-            // Never attach a ChatGPT login to plaintext HTTP, another hostname,
-            // or unrelated ChatGPT endpoints, even if a broad rule is configured.
+            // Never attach a ChatGPT login to another hostname or unrelated
+            // ChatGPT endpoints, even if a broad rule is configured.
             if !codex_destination(host, path, tls, method) {
                 return Ok(());
             }
@@ -112,6 +117,42 @@ fn inject_codex(headers: &mut HeaderMap, value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plaintext_requests_never_receive_credentials() {
+        let config: Config = toml::from_str(
+            r#"
+[store]
+[[proxy.rules]]
+domain = "example.com"
+auth = { type = "bearer", secret = "TOKEN" }
+[[proxy.rules]]
+domain = "basic.example"
+auth = { type = "basic", username = "u", secret = "TOKEN" }
+[[proxy.rules]]
+domain = "header.example"
+auth = { type = "header", name = "x-api-key", secret = "TOKEN" }
+"#,
+        )
+        .unwrap();
+        let store = Arc::new(
+            StoreStack::build(&config.store, Arc::new(tokio::sync::Notify::new()), "test")
+                .await
+                .unwrap(),
+        );
+        for host in ["example.com", "basic.example", "header.example"] {
+            let mut headers = HeaderMap::new();
+            // Over plaintext the rule is skipped without fetching the secret.
+            inject(host, "/", false, &::http::Method::GET, &mut headers, &config, &store)
+                .await
+                .unwrap();
+            assert!(headers.is_empty(), "{host}");
+            // Over TLS the rule applies; this store has no such secret.
+            assert!(inject(host, "/", true, &::http::Method::GET, &mut headers, &config, &store)
+                .await
+                .is_err());
+        }
+    }
     #[test]
     fn codex_injection_is_scoped_to_https_codex_api() {
         assert!(codex_destination(

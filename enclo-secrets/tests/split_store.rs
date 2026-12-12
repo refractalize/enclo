@@ -1,8 +1,9 @@
 #![cfg(target_os = "linux")]
+mod support;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     os::{
         fd::AsRawFd,
         unix::{fs::PermissionsExt, net::UnixStream},
@@ -79,11 +80,12 @@ VALUE="before"
 mode="deny-all"
 [proxy]
 enabled=true
+private_destination_hosts=["localhost"]
 [proxy.tls]
 ca_cert="ca.pem"
 ca_key="ca.key"
 [[proxy.rules]]
-domain="127.0.0.1"
+domain="localhost"
 auth={{type="bearer",secret="TOKEN"}}
 "#
     );
@@ -112,6 +114,7 @@ auth={{type="bearer",secret="TOKEN"}}
         fs::metadata(&private).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let upstream = support::Upstream::start(root.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let fd = listener.as_raw_fd();
@@ -125,7 +128,8 @@ auth={{type="bearer",secret="TOKEN"}}
         .arg(&public)
         .arg("--listen-fd")
         .arg(fd.to_string())
-        .env("PATH", root.path().join("missing"));
+        .env("PATH", root.path().join("missing"))
+        .env("SSL_CERT_FILE", &upstream.ca_file);
     use std::os::unix::process::CommandExt;
     unsafe {
         cmd.pre_exec(move || {
@@ -150,39 +154,17 @@ auth={{type="bearer",secret="TOKEN"}}
     wait_socket(&public, &mut proxy);
     assert_eq!(get(&public)["status"], "notFound");
     assert!(!fetched.exists());
-    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = upstream.local_addr().unwrap();
-    let worker = std::thread::spawn(move || {
-        let (mut c, _) = upstream.accept().unwrap();
-        let mut reader = BufReader::new(c.try_clone().unwrap());
-        let mut request = String::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            request.push_str(&line);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("authorization: bearer before"));
-        c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .unwrap();
-    });
-    let mut client = TcpStream::connect(addr).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    write!(
-        client,
-        "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut reply = String::new();
-    client.read_to_string(&mut reply).unwrap();
-    assert!(reply.starts_with("HTTP/1.1 200"));
-    worker.join().unwrap();
+    // Credentials are injected only into the TLS session the proxy opens
+    // for the CONNECT target.
+    let target = format!("localhost:{}", upstream.addr.port());
+    let (head, tls) = support::connect(addr, &root.path().join("ca.pem"), &target, "localhost");
+    let mut tls = tls.unwrap_or_else(|| panic!("CONNECT refused: {head}"));
+    let reply = support::exchange(
+        &mut tls,
+        &format!("GET / HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(upstream.request().contains("authorization: bearer before"));
     assert_eq!(fs::read_to_string(&fetched).unwrap().lines().count(), 1);
     let cached = get(&private);
     assert_eq!(cached["value"], "before");

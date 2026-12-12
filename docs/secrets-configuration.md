@@ -96,6 +96,8 @@ debounce_ms = 50
 
 After a dialog opens, another request for a secret already displayed in that dialog shares its result. Requests for different secrets never inherit that approval: they accumulate in a new debounce batch and are shown in a separate dialog after the active one closes.
 
+Dialogs are shown one at a time. A pending batch holds at most 16 distinct secret names (and 256 waiting requests); further names are denied immediately until that dialog is answered. Secret names containing control characters (including newlines), or invisible or bidirectional formatting characters, are refused before any dialog is shown, both as sent and after percent-decoding, so a request cannot rewrite the dialog text. `enclo-secrets serve --approval-label NAME` adds the name of the requesting connection or instance to the dialog title.
+
 ### `[[store.routes]]`
 
 Routes secret names to backend processes using wildcard patterns. Routes are evaluated in order; the first match wins.
@@ -193,6 +195,8 @@ path    = ""     # optional override
 | `enabled` | bool | `true` | Enable the Unix socket API |
 | `path` | string | *(managed by enclo)* | Override the socket path. Leave empty when using the Enclo connection supervisor. |
 
+The socket serves at most 64 connections at once; further clients wait until one closes. A request line may be at most 64 KiB; a longer line closes the connection. Requests for names that are empty, longer than 4096 bytes, or contain control or formatting characters receive `notFound` without reaching any backend.
+
 ### `[secrets.access]`
 
 Controls which secrets can be fetched via the socket API. Entries use the same
@@ -262,6 +266,29 @@ ca_key  = "certs/ca.key"
 |---|---|---|
 | `enabled` | bool | Enable the proxy. Requires `listen` and `tls`. |
 | `listen` | socket address | Address and port the proxy listens on. Example: `"127.0.0.1:8080"`. The port must be fixed (not `0`). `enclo-secrets serve --listen IP:PORT` overrides it. Ignored, and not required, when enclo starts the proxy: enclo passes a pre-bound socket on a free port via `--listen-fd`. |
+| `allow_private_destinations` | bool | Default `false`. Allow upstream connections to non-public addresses (see below). |
+| `private_destination_hosts` | list of strings | Default `[]`. Host patterns (same matching as rule domains) that may connect to non-public addresses while `allow_private_destinations` is `false`. |
+
+### Destination policy
+
+The proxy runs on the host, so by default it refuses to connect to addresses that are not on the public internet: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, including cloud metadata endpoints, and `fe80::/10`), CGNAT (`100.64/10`), multicast, broadcast, and documentation, benchmarking and reserved ranges. IPv4 addresses embedded in IPv6 (`::ffff:a.b.c.d`, NAT64, 6to4) are checked as IPv4. Both plain HTTP requests and `CONNECT` tunnels are checked, and refused destinations receive `403 Forbidden`.
+
+The check applies to the addresses the host name resolves to. The proxy resolves each destination once, drops refused addresses, and connects only to an address that passed the check, so a name cannot be re-resolved to a private address after the check (DNS rebinding). A name with both public and private addresses connects only to its public addresses.
+
+To reach internal services through the proxy, list them explicitly:
+
+```toml
+[proxy]
+private_destination_hosts = ["git.corp.example", "*.internal.example"]
+```
+
+or set `allow_private_destinations = true` to permit every destination.
+
+### Request handling
+
+Plain HTTP requests must use an absolute `http://` request URI. The destination, the rule match, and the connection all use the URI's authority; a `Host` header, if present, must name the same host and port (case-insensitively; port 80 is implied) or the request is rejected with `400 Bad Request`. Inside a `CONNECT` tunnel, the `Host` header (and any absolute-form request target) must likewise name the tunnel's host and port (port 443 is implied), so a credential cannot be routed to another virtual host on the same server.
+
+Credentials are injected only into HTTPS requests inside a `CONNECT` tunnel whose upstream certificate the proxy has verified for that host. Plaintext HTTP requests are forwarded without any injected credential, for every auth type. Upstream and injection failures are logged locally; clients receive only a generic error such as `502 upstream connection failed` or `502 credential injection failed`.
 
 ### `[proxy.tls]`
 
@@ -308,7 +335,7 @@ password_hash = "$argon2id$..."
 
 ### `[[proxy.rules]]`
 
-Rules controlling which authorization header is injected for outbound requests. Rules are matched by domain using wildcard patterns; the first match wins.
+Rules controlling which authorization header is injected for outbound HTTPS requests. Rules are matched by the destination host using case-insensitive wildcard patterns; the first match wins.
 
 ```toml
 [[proxy.rules]]
@@ -326,7 +353,7 @@ auth   = { type = "header", name = "X-Api-Key", secret = "API_KEY" }
 
 | Field | Type | Description |
 |---|---|---|
-| `domain` | string | Wildcard domain pattern. `*` matches any sequence excluding `.`. `*.example.com` matches `foo.example.com` but not `foo.bar.example.com`. |
+| `domain` | string | Wildcard host pattern, matched case-insensitively. `*` matches any sequence of characters **including `.`**, and `?` matches one character: `*.example.com` matches `foo.example.com` and `foo.bar.example.com` but not `example.com`. Always put a `.` after a leading `*`: `*example.com` also matches `evilexample.com`, and a warning is logged at load for such patterns. |
 | `auth` | auth config | The authorization to inject (see below). |
 
 **Auth types:**
