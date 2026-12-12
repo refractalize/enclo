@@ -392,7 +392,8 @@ routes, confirmation, caching, socket access policy, and proxy injection rules.
 No raw/unrestricted store socket is exposed. `secrets.socket.enabled` and
 `proxy.enabled` independently control which transports are created. The service
 uses a private copy of the loaded policy; edits take effect through `connections
-reload`, not behind the supervisor's back.
+reload`, not behind the supervisor's back. Approval dialogs name the connection that is
+asking (`enclo-secrets serve --approval-label NAME`).
 
 Build the host server and optional target-compatible client alongside enclo:
 

@@ -547,6 +547,8 @@ mode = "deny-all"
 allow = ["ALLOWED"]
 [proxy]
 enabled = true
+# The fixture upstream is on loopback, which the proxy refuses by default.
+allow_private_destinations = true
 [proxy.tls]
 ca_cert = "certs/ca.crt"
 ca_key = "certs/ca.key"
@@ -651,11 +653,10 @@ secret = "PROXY_ONLY"
     let request = fs::read_to_string(f.root.join("http-requests"))
         .unwrap()
         .to_lowercase();
-    assert!(
-        request.contains("authorization: bearer synthetic-fixture-value"),
-        "{request}"
-    );
-    assert!(!request.contains("proxy-authorization:"));
+    // Credentials are only injected inside TLS, never into plaintext requests,
+    // even when a rule matches the destination.
+    assert!(!request.contains("authorization:"), "{request}");
+    assert!(!request.contains("synthetic-fixture-value"), "{request}");
     let unauthenticated = run(
         &f,
         &[
@@ -676,7 +677,8 @@ secret = "PROXY_ONLY"
     );
     assert_eq!(unauthenticated.stdout, b"407");
 
-    assert!(fs::read_to_string(f.root.join("requests"))
+    // The plaintext request never fetched the rule's secret.
+    assert!(!fs::read_to_string(f.root.join("requests"))
         .unwrap()
         .contains("PROXY_ONLY"));
     let status = f.cli("connections").arg("status").output().unwrap();

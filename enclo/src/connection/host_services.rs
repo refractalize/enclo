@@ -427,6 +427,9 @@ impl HostServices {
             .arg(self.dir.join("sock"))
             .arg("--ready-file")
             .arg(self.dir.join("ready"))
+            // Approval dialogs name the connection that is asking.
+            .arg("--approval-label")
+            .arg(&self.connection_name)
             .current_dir(&prepared.source_dir)
             .process_group(0)
             .kill_on_drop(true)
@@ -835,13 +838,23 @@ mod orphan_tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
-    fn spawn_group(socket: &Path) -> std::process::Child {
-        std::process::Command::new("sh")
+    async fn spawn_group(socket: &Path) -> std::process::Child {
+        let child = std::process::Command::new("sh")
             .args(["-c", "sleep 100; :", "sh", "--socket"])
             .arg(socket)
             .process_group(0)
             .spawn()
-            .unwrap()
+            .unwrap();
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !leader_matches(pid, socket).await {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
     }
     fn write_record(root: &Path, pgid: u32, dir: &Path) {
         fs::write(
@@ -863,7 +876,8 @@ mod orphan_tests {
         fs::create_dir(&dir).unwrap();
 
         // A process that is not the recorded generation's server survives.
-        let mut other = spawn_group(&root.join("hs-other/sock"));
+        let mut other = spawn_group(&root.join("hs-other/sock")).await;
+        assert!(!leader_matches(other.id() as i32, &dir.join("sock")).await);
         write_record(&root, other.id(), &dir);
         retire_orphan(&root).await.unwrap();
         assert!(other.try_wait().unwrap().is_none());
@@ -873,10 +887,10 @@ mod orphan_tests {
         other.wait().unwrap();
 
         fs::create_dir(&dir).unwrap();
-        let mut orphan = spawn_group(&dir.join("sock"));
+        let mut orphan = spawn_group(&dir.join("sock")).await;
         write_record(&root, orphan.id(), &dir);
         retire_orphan(&root).await.unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while orphan.try_wait().unwrap().is_none() {
             assert!(std::time::Instant::now() < deadline, "orphan survived");
             std::thread::sleep(Duration::from_millis(20));
