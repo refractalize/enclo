@@ -2,7 +2,7 @@
 
 Inside the container, the `enclo` binary is the `enclo-container-client`. It provides commands for fetching secrets and running commands with secrets or proxy settings injected as environment variables.
 
-Starting services for a connection that uses the target client (secrets, web publishing, tunnels, agent skills or shims) installs it at `~/.local/bin/enclo` on the SSH target. The client is the installed build for the host's architecture.
+Starting services for a connection that uses the target client (secrets, web publishing, tunnels, agent skills or shims) installs it at `~/.local/bin/enclo` on the SSH target. The client is the installed build matching the target's architecture (from `uname -m`); set `services.client_binary` in the profile to use a specific build.
 
 The client selects the only active connection automatically. If several connections are active for the same target user, select one with `enclo --connection NAME COMMAND` or set `ENCLO_CONNECTION`. The command-line option takes precedence.
 

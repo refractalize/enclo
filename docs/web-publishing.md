@@ -47,7 +47,7 @@ Supply an existing Caddy instance with a dedicated loopback HTTP server and a fa
 }
 ```
 
-Configure the connection profile on the host. `enclo-web` and `enclo-tunnel` are discovered beside the target client: the installed build for the host's architecture. Existing profiles may still override the web helper with `services.web.binary`. Relative file paths resolve against the profile directory.
+Configure the connection profile on the host. `enclo-web` and `enclo-tunnel` are discovered beside the target client: the installed build matching the target's architecture, or the build named by `services.client_binary`. Existing profiles may still override the web helper with `services.web.binary`. Relative file paths resolve against the profile directory.
 
 ```toml
 [target]
