@@ -76,6 +76,23 @@ pub fn bundled_client() -> Option<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
 }
 
+/// The installed container client for Linux targets of another architecture,
+/// named by its target-triple architecture (such as `aarch64`). Only staged
+/// `targets/TRIPLE` builds qualify; a build tree's own client is native.
+pub fn bundled_client_for(arch: &str) -> Option<PathBuf> {
+    let dir = exe_dir().ok()?;
+    let triples = [
+        format!("{arch}-unknown-linux-musl"),
+        format!("{arch}-unknown-linux-gnu"),
+    ];
+    let mut candidates = target_candidates(&dir, &triples, "enclo-container-client");
+    candidates.pop();
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

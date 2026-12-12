@@ -278,8 +278,7 @@ async fn run_inner(
     };
     let started = tokio::select! { result = services.ensure_ready() => result, result = &mut signal => result.and_then(|_| Err(anyhow::anyhow!("connection startup interrupted"))) };
     if let Err(error) = started {
-        services.stop().await?;
-        return Err(error);
+        return Err(with_cleanup(error, services.stop().await));
     }
     tracing::info!(connection = %path.display(), "services ready");
     if let Some(mut stream) = startup.take() {
@@ -288,8 +287,9 @@ async fn run_inner(
             error: None,
         };
         if let Err(error) = stream.write_all(&serde_json::to_vec(&reply)?).await {
-            services.stop().await?;
-            return Err(error).context("services launcher disconnected before readiness");
+            let error =
+                anyhow::Error::from(error).context("services launcher disconnected before readiness");
+            return Err(with_cleanup(error, services.stop().await));
         }
     }
     eprintln!(
@@ -360,9 +360,12 @@ async fn run_inner(
             }
         }
     };
-    services.stop().await?;
+    let cleanup = services.stop().await;
     tracing::info!(connection = %path.display(), "services stopped");
-    outcome
+    match outcome {
+        Ok(()) => cleanup,
+        Err(error) => Err(with_cleanup(error, cleanup)),
+    }
 }
 
 /// Serialize session-triggered startup/recovery across concurrent callers.

@@ -83,20 +83,18 @@ impl ConnectionProfile {
             }
             *config = config.canonicalize().context("resolve SSH config")?;
         }
-        if let Some(secrets) = &mut profile.services.secrets {
-            let file = &mut secrets.config;
-            if file.is_relative() {
-                *file = path.parent().unwrap_or(Path::new(".")).join(&file);
-            }
-            *file = file
-                .canonicalize()
-                .context("resolve secrets service configuration")?;
-        }
-        for file in profile
-            .services
+        let services = &mut profile.services;
+        let secrets_files = services
+            .secrets
+            .iter_mut()
+            .flat_map(|s| std::iter::once(&mut s.config).chain(s.client_binary.iter_mut()));
+        let web_files = services
             .web
             .iter_mut()
-            .flat_map(|web| web.binary.iter_mut().chain(web.ca_certificate.iter_mut()))
+            .flat_map(|web| web.binary.iter_mut().chain(web.ca_certificate.iter_mut()));
+        for file in secrets_files
+            .chain(services.client_binary.iter_mut())
+            .chain(web_files)
         {
             if file.is_relative() {
                 *file = path.parent().unwrap_or(Path::new(".")).join(&*file);
@@ -105,16 +103,20 @@ impl ConnectionProfile {
                 .canonicalize()
                 .with_context(|| format!("resolve connection service file {}", file.display()))?;
         }
-        // Services that run the target client use the installed build for this
-        // machine's architecture.
+        // Services that run the target client use `client_binary` when set, else
+        // the installed build for this machine's architecture. Startup selects
+        // another installed build when the target's architecture differs.
         let services = &profile.services;
         if services.secrets.is_some()
-                || services.web.is_some()
-                || services.tunnels_enabled()
-                || services.agent_skills.enabled
+            || services.web.is_some()
+            || services.tunnels_enabled()
+            || services.agent_skills.enabled
             || !services.shims.programs.is_empty()
         {
-            profile.services.client = crate::install_layout::bundled_client();
+            profile.services.client = match services.client_override() {
+                Some(path) => Some(path.clone()),
+                None => crate::install_layout::bundled_client(),
+            };
         }
         profile.validate()?;
         Ok(profile)
@@ -124,17 +126,29 @@ impl ConnectionProfile {
         for (name, path) in self.services.target_helpers() {
             ensure!(path.is_file(), "missing {name} at {}", path.display());
         }
+        ensure!(
+            self.services.client_binary.is_none()
+                || self
+                    .services
+                    .secrets
+                    .as_ref()
+                    .is_none_or(|s| s.client_binary.is_none()),
+            "set client_binary in [services] or [services.secrets], not both"
+        );
+        if let Some(tunnel) = &self.services.tunnel {
+            tunnel.validate()?;
+        }
         if self.services.tunnels_enabled() {
             ensure!(
                 self.services.client().is_some(),
-                "tunnels require an installed target build of enclo-container-client for this architecture"
+                "tunnels require an installed target build of enclo-container-client for this architecture, or services.client_binary"
             );
         }
         if let Some(web) = &self.services.web {
             web.validate()?;
             ensure!(
                 self.services.client().is_some(),
-                "web publishing requires an installed target build of enclo-container-client for this architecture"
+                "web publishing requires an installed target build of enclo-container-client for this architecture, or services.client_binary"
             );
         }
         if !self.services.shims.programs.is_empty() {
@@ -142,13 +156,13 @@ impl ConnectionProfile {
             ensure!(
                 self.services.client().is_some()
                     && self.services.secrets.is_some(),
-                "services.shims requires the secrets proxy and an installed target build of enclo-container-client for this architecture"
+                "services.shims requires the secrets proxy and an installed target build of enclo-container-client for this architecture, or services.client_binary"
             );
         }
         if self.services.agent_skills.enabled {
             ensure!(
                 self.services.client().is_some(),
-                "services.agent_skills requires an installed target build of enclo-container-client for this architecture"
+                "services.agent_skills requires an installed target build of enclo-container-client for this architecture, or services.client_binary"
             );
             ensure!(
                 !self.services.agent_skills.agents.is_empty(),
@@ -411,16 +425,18 @@ impl Services for SshServices {
             return self.runtime.check(&self.profile).await;
         }
         self.lock = Some(self.runtime.lock()?);
-        let result = self.start().await;
-        if result.is_err() {
-            self.stop().await?;
+        if let Err(error) = self.start().await {
+            return Err(with_cleanup(error, self.stop().await));
         }
-        result
+        Ok(())
     }
+    /// Every teardown step runs even when an earlier one fails, so a failure
+    /// cannot leave host services, remote settings or the desktop behind.
     async fn stop(&mut self) -> Result<()> {
         if !self.owner {
             return Ok(());
         }
+        let mut errors = Vec::new();
         if self.owns_socket {
             let _ = fs::remove_file(self.runtime.dir.join("ready"));
         }
@@ -431,35 +447,38 @@ impl Services for SshServices {
         if let Some(web) = self.web.take() {
             (self.persistent_sites, routes_withdrawn) = web.stop().await;
         }
-        if let Some(child) = &mut self.child {
-            terminate(child).await?;
+        // Dropping the child afterwards still kills it if termination failed.
+        if let Some(mut child) = self.child.take() {
+            if let Err(error) = terminate(&mut child).await {
+                errors.push(error.context("stop SSH service transport"));
+            }
         }
-        self.child = None;
         if routes_withdrawn {
-            fs::remove_file(self.runtime.dir.join(web::JOURNAL))?;
+            if let Err(error) = remove_if_present(&self.runtime.dir.join(web::JOURNAL)) {
+                errors.push(error.context("remove web recovery journal"));
+            }
         }
-        if let Some(desktop) = &mut self.desktop {
-            desktop.stop().await?;
+        if let Some(mut desktop) = self.desktop.take() {
+            if let Err(error) = desktop.stop().await {
+                errors.push(error.context("stop desktop proxies"));
+            }
         }
-        self.desktop = None;
         if let Some(mut host) = self.host.take() {
-            host.stop(&self.profile).await?;
-        }
-        if self.owns_socket {
-            let _ = fs::remove_file(self.runtime.dir.join("services-env"));
+            if let Err(error) = host.stop(&self.profile).await {
+                errors.push(error.context("stop host services"));
+            }
         }
         // Keep the directory and lock inode stable to avoid lock replacement races.
         if self.owns_socket {
+            let _ = fs::remove_file(self.runtime.dir.join("services-env"));
             let _ = fs::remove_file(self.runtime.dir.join("ready"));
-            match fs::remove_file(self.runtime.socket()) {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
+            if let Err(error) = remove_if_present(&self.runtime.socket()) {
+                errors.push(error.context("remove SSH control socket"));
             }
         }
         self.owns_socket = false;
         self.lock = None;
-        Ok(())
+        combine(errors)
     }
     async fn wait(&mut self) -> Result<()> {
         if let Some(child) = &mut self.child {
@@ -474,13 +493,10 @@ impl Services for SshServices {
 }
 impl SshServices {
     async fn start(&mut self) -> Result<()> {
-        web::recover(&self.runtime, &self.profile).await?;
-        // Under our exclusive lock, stale sockets are safe to remove, but don't
-        // steal an orphaned live master left behind by an older supervisor.
-        ensure!(
-            self.runtime.transport_check(&self.profile).await.is_err(),
-            "a service transport is already running"
-        );
+        // Caddy being unreachable must not block services that don't need it;
+        // recovery keeps its journal and retries on a later start.
+        web::recover(&self.runtime, &self.profile).await;
+        self.retire_orphans().await?;
         self.owns_socket = true;
         let _ = fs::remove_file(self.runtime.dir.join("ready"));
         // A killed supervisor can leave the prior generation's environment pointer.
@@ -566,6 +582,10 @@ impl SshServices {
                 tunnel::Service::start(
                     &self.runtime,
                     &self.profile.target.ssh,
+                    tunnel::Policy::new(
+                        self.profile.services.tunnel.as_ref().unwrap(),
+                        self.profile.services.web.as_ref().map(|w| w.admin.port()),
+                    ),
                     &self.persistent_tunnels,
                 )
                 .await?,
@@ -590,6 +610,71 @@ impl SshServices {
             profile_revision(&self.profile)?.as_bytes(),
         )?;
         Ok(())
+    }
+}
+
+impl SshServices {
+    /// We hold the services lock, which the kernel releases however its previous
+    /// holder exits. A live transport or secrets group in this runtime therefore
+    /// belongs to a supervisor that is gone (for example killed by SIGKILL or the
+    /// OOM killer); retire them instead of failing every later start.
+    async fn retire_orphans(&self) -> Result<()> {
+        if let Err(error) = host_services::retire_orphan(&self.runtime.dir).await {
+            tracing::warn!(error = format!("{error:#}"), "could not retire orphaned host secrets service");
+        }
+        if self.runtime.transport_check(&self.profile).await.is_err() {
+            return Ok(());
+        }
+        tracing::warn!("retiring SSH service transport left by a supervisor that no longer runs");
+        eprintln!("Retiring a service transport left by a stopped supervisor");
+        let exit = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.runtime
+                .control_command("exit")
+                .arg(&self.profile.target.ssh)
+                .output(),
+        )
+        .await
+        .context("retire orphaned SSH service transport: timed out")?
+        .context("retire orphaned SSH service transport")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.runtime.transport_check(&self.profile).await.is_ok() {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "a service transport from a stopped supervisor is still running and did not exit: {}",
+                String::from_utf8_lossy(&exit.stderr).trim()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+}
+
+/// Keeps the original failure while reporting a failed cleanup alongside it.
+fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!(
+            "cleanup after this failure also failed ({cleanup:#})"
+        )),
+    }
+}
+fn combine(errors: Vec<anyhow::Error>) -> Result<()> {
+    let mut errors = errors.into_iter();
+    let Some(first) = errors.next() else {
+        return Ok(());
+    };
+    let rest = errors.map(|e| format!("{e:#}")).collect::<Vec<_>>();
+    if rest.is_empty() {
+        return Err(first);
+    }
+    bail!("{first:#}; {}", rest.join("; "))
+}
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("remove {}", path.display()))),
     }
 }
 
@@ -835,10 +920,73 @@ mod tests {
         }
         assert!(profile("[services.shims]\nprograms=['gh']").unwrap().validate().is_err());
         assert!(profile("[services.shims]\nprogram=['gh']").is_err());
-        // The client is never configured in the profile.
-        for removed in ["[services]\nclient_binary='c'", "[services]\nclient='c'", "[services.secrets]\nconfig='s'\nclient_binary='c'"] {
-            assert!(toml::from_str::<ConnectionProfile>(&format!("{base}{removed}")).is_err(), "{removed}");
+        // The resolved client is never read from the profile.
+        assert!(toml::from_str::<ConnectionProfile>(&format!("{base}[services]\nclient='c'")).is_err());
+    }
+    #[test]
+    fn client_binary_overrides_the_installed_client_in_either_location() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("secrets.toml"), "").unwrap();
+        fs::write(dir.path().join("client"), "").unwrap();
+        let load = |services: &str| {
+            let path = dir.path().join("work.toml");
+            fs::write(&path, format!("[target]\nssh='example'\n{services}")).unwrap();
+            ConnectionProfile::load(&path)
+        };
+        let client = dir.path().join("client").canonicalize().unwrap();
+        for services in [
+            "[services]\nclient_binary='client'\n[services.agent_skills]\nenabled=true",
+            "[services.secrets]\nconfig='secrets.toml'\nclient_binary='client'",
+        ] {
+            let profile = load(services).unwrap();
+            assert_eq!(profile.services.client(), Some(&client), "{services}");
+            assert_eq!(profile.services.client_override(), Some(&client));
         }
+        assert!(load("[services]\nclient_binary='client'\n[services.secrets]\nconfig='secrets.toml'\nclient_binary='client'").is_err());
+        assert!(load("[services]\nclient_binary='missing'").is_err());
+    }
+    #[test]
+    fn tunnel_host_port_allowlist_is_validated() {
+        let base = "[target]\nssh='example'\n";
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("enclo-tunnel"), "").unwrap();
+        let profile = |tunnel: &str| {
+            let mut p: ConnectionProfile =
+                toml::from_str(&format!("{base}[services.tunnel]\nenabled=true\n{tunnel}"))
+                    .unwrap();
+            p.services.client = Some(dir.path().join("client"));
+            p
+        };
+        profile("").validate().unwrap();
+        profile("host_ports=['8000-8999', 3000]").validate().unwrap();
+        assert!(profile("host_ports=['22']").validate().is_err());
+        assert!(toml::from_str::<ConnectionProfile>(&format!(
+            "{base}[services.tunnel]\nenabled=true\nhost_ports=['x']"
+        ))
+        .is_err());
+    }
+    #[test]
+    fn cleanup_failures_keep_the_original_error() {
+        let original = anyhow::anyhow!("transport failed");
+        let error = with_cleanup(original, Err(anyhow::anyhow!("rm failed")));
+        assert_eq!(error.root_cause().to_string(), "transport failed");
+        let text = format!("{error:#}");
+        assert!(text.contains("rm failed") && text.ends_with("transport failed"), "{text}");
+        assert_eq!(
+            with_cleanup(anyhow::anyhow!("only"), Ok(())).to_string(),
+            "only"
+        );
+        combine(vec![]).unwrap();
+        assert_eq!(
+            combine(vec![anyhow::anyhow!("a")]).unwrap_err().to_string(),
+            "a"
+        );
+        assert_eq!(
+            combine(vec![anyhow::anyhow!("a"), anyhow::anyhow!("b")])
+                .unwrap_err()
+                .to_string(),
+            "a; b"
+        );
     }
     #[test]
     fn host_target_schema_is_exclusive() {

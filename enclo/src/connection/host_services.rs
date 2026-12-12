@@ -8,8 +8,12 @@ use tokio::io::AsyncWriteExt;
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub secrets: Option<SecretsConfig>,
-    /// The target client: the installed build for this machine's architecture,
-    /// resolved when the profile is loaded, never read from the profile.
+    /// Optional target client override, for targets whose architecture or libc
+    /// has no installed build. Relative to the connection profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_binary: Option<PathBuf>,
+    /// The target client: `client_binary`, else the installed build for this
+    /// machine's architecture, resolved when the profile is loaded.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub client: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,7 +58,13 @@ impl ServiceConfig {
         self.tunnel.as_ref().is_some_and(|t| t.enabled)
     }
     pub fn target_helpers(&self) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
-        let client = self.client();
+        self.target_helpers_with(self.client().map(PathBuf::as_path))
+    }
+    /// Helpers beside a selected client, unless configured explicitly.
+    pub fn target_helpers_with<'a>(
+        &'a self,
+        client: Option<&'a Path>,
+    ) -> impl Iterator<Item = (&'static str, PathBuf)> + 'a {
         [
             (
                 "enclo-web",
@@ -74,6 +84,12 @@ impl ServiceConfig {
     }
     pub fn client(&self) -> Option<&PathBuf> {
         self.client.as_ref()
+    }
+    /// The configured client, including the older `[services.secrets]` location.
+    pub fn client_override(&self) -> Option<&PathBuf> {
+        self.client_binary
+            .as_ref()
+            .or_else(|| self.secrets.as_ref()?.client_binary.as_ref())
     }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -139,6 +155,9 @@ mod skill_tests {
 pub struct SecretsConfig {
     /// Existing, trusted host secrets policy. Relative to the connection profile.
     pub config: PathBuf,
+    /// Older location of `services.client_binary`, still accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_binary: Option<PathBuf>,
     #[serde(default = "default_port")]
     pub remote_proxy_port: u16,
     #[serde(default)]
@@ -259,7 +278,97 @@ impl Drop for HostServices {
             unsafe {
                 libc::kill(-group, libc::SIGKILL);
             }
+            self.forget_group();
         }
+    }
+}
+
+/// Records the secrets process group in the runtime directory, so a later
+/// supervisor can stop it if this one is killed without running its cleanup.
+const GROUP_RECORD: &str = "host-services-group.json";
+#[derive(Serialize, Deserialize)]
+struct GroupRecord {
+    pgid: i32,
+    /// This generation's private `hs-*` directory, named in the leader's arguments.
+    dir: PathBuf,
+}
+
+/// Stops a secrets process group left by a supervisor that no longer runs. The
+/// caller must hold the services lock. The group is signalled only while its
+/// leader is still the recorded `enclo-secrets` process for that generation.
+pub async fn retire_orphan(root: &Path) -> Result<()> {
+    let root = root.canonicalize()?;
+    let record_path = root.join(GROUP_RECORD);
+    let bytes = match fs::read(&record_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("read host services group record"),
+    };
+    let record: Option<GroupRecord> = serde_json::from_slice(&bytes).ok();
+    if let Some(record) = record.filter(|r| {
+        r.pgid > 1
+            && r.dir.parent() == Some(root.as_path())
+            && r.dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("hs-"))
+    }) {
+        if leader_matches(record.pgid, &record.dir.join("sock")).await {
+            tracing::warn!(
+                pgid = record.pgid,
+                "stopping host secrets service left by a supervisor that no longer runs"
+            );
+            stop_group(record.pgid).await;
+        }
+        match fs::remove_dir_all(&record.dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e).context("remove orphaned host services directory"),
+        }
+    }
+    fs::remove_file(&record_path)?;
+    Ok(())
+}
+/// Whether `pid` still leads its own process group and is the secrets server
+/// started with this socket path (a fresh random directory per generation).
+async fn leader_matches(pid: i32, socket: &Path) -> bool {
+    if unsafe { libc::getpgid(pid) } != pid {
+        return false;
+    }
+    let Some(socket) = socket.to_str() else {
+        return false;
+    };
+    if cfg!(target_os = "linux") {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+            cmdline
+                .split(|b| *b == 0)
+                .any(|arg| arg == socket.as_bytes())
+        })
+    } else {
+        let output = Command::new("ps")
+            .args(["-ww", "-o", "command=", "-p"])
+            .arg(pid.to_string())
+            .output()
+            .await;
+        output.is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .any(|arg| arg == socket)
+        })
+    }
+}
+async fn stop_group(pgid: i32) {
+    let alive = || unsafe { libc::kill(-pgid, 0) } == 0;
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while alive() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
     }
 }
 impl HostServices {
@@ -318,6 +427,9 @@ impl HostServices {
             .arg(self.dir.join("sock"))
             .arg("--ready-file")
             .arg(self.dir.join("ready"))
+            // Approval dialogs name the connection that is asking.
+            .arg("--approval-label")
+            .arg(&self.connection_name)
             .current_dir(&prepared.source_dir)
             .process_group(0)
             .kill_on_drop(true)
@@ -363,6 +475,18 @@ impl HostServices {
         let child = cmd.spawn()?;
         self.group = child.id().map(|id| id as i32);
         self.child = Some(child);
+        if let Some(pgid) = self.group {
+            let record = self.dir.parent().unwrap().join(GROUP_RECORD);
+            let _ = fs::remove_file(&record);
+            private_write(
+                &record,
+                &serde_json::to_vec(&GroupRecord {
+                    pgid,
+                    dir: self.dir.clone(),
+                })?,
+            )
+            .context("record host services process group")?;
+        }
         drop(listener);
         let socket_enabled = prepared.socket_enabled;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -477,13 +601,25 @@ impl HostServices {
                 settings.insert("NODE_EXTRA_CA_CERTS".into(), format!("{dir}/ca.pem"));
             }
         }
-        if let Some(binary) = profile.services.client() {
-            let bytes = fs::read(binary).context("read target-compatible container client")?;
+        let client = match profile.services.client() {
+            Some(_) if profile.services.client_override().is_some() => {
+                profile.services.client().cloned()
+            }
+            Some(native) => Some(select_client(profile, native).await?),
+            None => None,
+        };
+        if let Some(binary) = &client {
+            let bytes = fs::read(binary).with_context(|| {
+                format!(
+                    "read target-compatible container client {}",
+                    binary.display()
+                )
+            })?;
             remote(profile, &format!("umask 077; mkdir '{dir}/bin' '{dir}/commands' && cat > '{dir}/bin/enclo' && chmod 700 '{dir}/bin/enclo'"), &bytes).await?;
             if profile.services.secrets.is_some() {
                 remote(profile, &format!("cd '{dir}/commands' && for cmd in get run proxy auth aws-credentials; do ln ../bin/enclo enclo-$cmd || exit 1; done"), &[]).await?;
             }
-            for (name, path) in profile.services.target_helpers() {
+            for (name, path) in profile.services.target_helpers_with(Some(binary)) {
                 remote(profile, &format!("umask 077; cat > '{dir}/commands/{name}' && chmod 700 '{dir}/commands/{name}' && '{dir}/commands/{name}' --help >/dev/null"), &fs::read(&path).with_context(|| format!("read target helper {}",path.display()))?).await?;
             }
             remote(
@@ -492,7 +628,7 @@ impl HostServices {
                 &[],
             )
             .await
-            .context("the installed target client must run on the target; its architecture/libc must match this machine's")?;
+            .with_context(|| format!("the target client {} must run on the target; its architecture/libc must match the target's (set services.client_binary for another build)", binary.display()))?;
         }
         let mut env = String::from("# Private connection environment\n");
         for (name, value) in &settings {
@@ -543,6 +679,11 @@ impl HostServices {
         }
         Ok(())
     }
+    fn forget_group(&self) {
+        if let Some(root) = self.dir.parent() {
+            let _ = fs::remove_file(root.join(GROUP_RECORD));
+        }
+    }
     pub fn environment_file(&self) -> Option<String> {
         self.remote.as_ref().map(|dir| format!("{dir}/env.sh"))
     }
@@ -560,6 +701,7 @@ impl HostServices {
             if let Some(child) = &mut self.child {
                 let _ = child.wait().await;
             }
+            self.forget_group();
         }
         self.child = None;
         self.password = None;
@@ -592,6 +734,58 @@ impl HostServices {
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+}
+
+/// The installed client build for the target's `uname -m`, preferring the
+/// already-resolved build when the target shares this machine's architecture.
+async fn select_client(profile: &ConnectionProfile, native: &Path) -> Result<PathBuf> {
+    let output = remote(profile, "uname -m", &[])
+        .await
+        .context("query the target's architecture")?;
+    let machine = String::from_utf8_lossy(&output).trim().to_owned();
+    ensure!(
+        !machine.is_empty()
+            && machine.len() <= 32
+            && machine
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "unexpected target architecture {machine:?} from uname -m"
+    );
+    let (arch, triple_arch) = target_arch(&machine);
+    if arch == std::env::consts::ARCH {
+        return Ok(native.to_owned());
+    }
+    crate::install_layout::bundled_client_for(triple_arch).with_context(|| {
+        format!(
+            "no installed enclo-container-client for the target's architecture {machine} \
+             (expected targets/{triple_arch}-unknown-linux-musl or -gnu); install a build \
+             for it or set services.client_binary"
+        )
+    })
+}
+/// Maps `uname -m` to Rust's `std::env::consts::ARCH` and target-triple names.
+fn target_arch(machine: &str) -> (&str, &str) {
+    match machine {
+        "x86_64" | "amd64" => ("x86_64", "x86_64"),
+        "aarch64" | "arm64" => ("aarch64", "aarch64"),
+        "riscv64" => ("riscv64", "riscv64gc"),
+        "ppc64le" => ("powerpc64", "powerpc64le"),
+        "i386" | "i486" | "i586" | "i686" => ("x86", "i686"),
+        other => (other, other),
+    }
+}
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+    #[test]
+    fn uname_machines_map_to_rust_architectures() {
+        assert_eq!(target_arch("x86_64"), ("x86_64", "x86_64"));
+        assert_eq!(target_arch("arm64"), ("aarch64", "aarch64"));
+        assert_eq!(target_arch("aarch64"), ("aarch64", "aarch64"));
+        assert_eq!(target_arch("riscv64"), ("riscv64", "riscv64gc"));
+        assert_eq!(target_arch("i686"), ("x86", "i686"));
+        assert_eq!(target_arch("s390x"), ("s390x", "s390x"));
     }
 }
 
@@ -637,4 +831,73 @@ async fn remote(profile: &ConnectionProfile, script: &str, input: &[u8]) -> Resu
     })
     .await?;
     result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod orphan_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    async fn spawn_group(socket: &Path) -> std::process::Child {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "sleep 100; :", "sh", "--socket"])
+            .arg(socket)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !leader_matches(pid, socket).await {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+    fn write_record(root: &Path, pgid: u32, dir: &Path) {
+        fs::write(
+            root.join(GROUP_RECORD),
+            serde_json::to_vec(&GroupRecord {
+                pgid: pgid as i32,
+                dir: dir.to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn orphaned_secrets_group_is_stopped_only_when_it_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let dir = root.join("hs-0000abcd");
+        fs::create_dir(&dir).unwrap();
+
+        // A process that is not the recorded generation's server survives.
+        let mut other = spawn_group(&root.join("hs-other/sock")).await;
+        assert!(!leader_matches(other.id() as i32, &dir.join("sock")).await);
+        write_record(&root, other.id(), &dir);
+        retire_orphan(&root).await.unwrap();
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(!root.join(GROUP_RECORD).exists());
+        assert!(!dir.exists());
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        fs::create_dir(&dir).unwrap();
+        let mut orphan = spawn_group(&dir.join("sock")).await;
+        write_record(&root, orphan.id(), &dir);
+        retire_orphan(&root).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while orphan.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "orphan survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!root.join(GROUP_RECORD).exists());
+        assert!(!dir.exists());
+        // No record: nothing to do.
+        retire_orphan(&root).await.unwrap();
+    }
 }
