@@ -269,68 +269,152 @@ fn upstream_prefix(owner: &str) -> String {
     format!("web-{}-", &owner[6..18])
 }
 
-pub(super) async fn recover(runtime: &Runtime, profile: &ConnectionProfile) -> Result<()> {
-    use std::{io::ErrorKind, os::unix::fs::FileTypeExt};
-    let journal = runtime.dir.join(JOURNAL);
-    let bytes = match fs::read(&journal) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    let old: Generation = serde_json::from_slice(&bytes).context("read previous web generation")?;
-    let owner = owner(runtime)?;
-    for endpoint in old.config.endpoints() {
-        endpoint
-            .reconcile(&owner, &BTreeMap::new())
-            .await
-            .context("withdraw previous web generation from Caddy")?;
+const PENDING_PREFIX: &str = "web-pending-";
+fn pending_name(config: &Config) -> Result<String> {
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(config)?));
+    Ok(format!("{PENDING_PREFIX}{}.json", &digest[..16]))
+}
+
+/// Withdraws routes and SSH state left by earlier web generations. Failures are
+/// logged, never fatal: services that don't need Caddy, including profiles that
+/// no longer publish web previews, must still start while Caddy is unreachable.
+/// A journal whose routes could not be withdrawn is kept and retried on a later
+/// start; its sockets are already gone, so stale routes can only fail requests.
+pub(super) async fn recover(runtime: &Runtime, profile: &ConnectionProfile) {
+    if let Err(error) = recover_journals(runtime, profile).await {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "could not recover previous web generation; will retry on next start"
+        );
     }
-    if let Ok(meta) = fs::symlink_metadata(runtime.socket()) {
-        if meta.file_type().is_socket()
-            && meta.dev() == old.master_device
-            && meta.ino() == old.master_inode
-            && runtime.transport_check(profile).await.is_ok()
-        {
-            let check = tokio::time::timeout(
-                Duration::from_secs(3),
-                runtime
-                    .control_command("check")
-                    .arg(&profile.target.ssh)
-                    .output(),
-            )
-            .await??;
-            let expected = format!("(pid={})", old.master_pid);
-            ensure!(
-                check.status.success()
-                    && String::from_utf8_lossy(&check.stderr)
-                        .split_whitespace()
-                        .any(|token| token == expected),
-                "existing SSH master differs from the previous web generation"
-            );
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                runtime
-                    .control_command("exit")
-                    .arg(&profile.target.ssh)
-                    .output(),
-            )
-            .await??;
-            ensure!(
-                result.status.success(),
-                "could not retire previous web SSH master"
-            );
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while runtime.transport_check(profile).await.is_ok() {
-                ensure!(
-                    tokio::time::Instant::now() < deadline,
-                    "previous web SSH master did not exit"
-                );
-                tokio::time::sleep(Duration::from_millis(25)).await;
+}
+async fn recover_journals(runtime: &Runtime, profile: &ConnectionProfile) -> Result<()> {
+    use std::io::ErrorKind;
+    let owner = owner(runtime)?;
+    let journal = runtime.dir.join(JOURNAL);
+    match fs::read(&journal) {
+        Ok(bytes) => match serde_json::from_slice::<Generation>(&bytes) {
+            Ok(old) => {
+                if let Err(error) = retire_master(runtime, profile, &old).await {
+                    tracing::warn!(error = format!("{error:#}"), "could not retire previous web SSH master");
+                }
+                if let Err(error) = remove_upstreams(runtime, &old.config, &owner) {
+                    tracing::warn!(error = format!("{error:#}"), "could not remove previous web sockets");
+                }
+                if withdraw(&old.config, &owner).await {
+                    fs::remove_file(&journal)?;
+                } else {
+                    // Out of the way of the journal the next generation writes.
+                    fs::rename(&journal, runtime.dir.join(pending_name(&old.config)?))?;
+                }
             }
+            Err(error) => tracing::warn!(
+                %error,
+                journal = %journal.display(),
+                "unreadable web recovery journal; withdraw its Caddy routes manually"
+            ),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e).context("read previous web generation"),
+    }
+    for entry in fs::read_dir(&runtime.dir)? {
+        let path = entry?.path();
+        let pending = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(PENDING_PREFIX) && n.ends_with(".json"));
+        if !pending {
+            continue;
+        }
+        match fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(serde_json::from_slice::<Generation>(&b)?))
+        {
+            Ok(old) => {
+                if withdraw(&old.config, &owner).await {
+                    fs::remove_file(&path)?;
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                journal = %path.display(),
+                "unreadable pending web journal"
+            ),
         }
     }
-    let dir = old.config.socket_directory.as_ref().unwrap_or(&runtime.dir);
-    let prefix = upstream_prefix(&owner);
+    Ok(())
+}
+/// Removes every route this runtime owns from the generation's Caddy servers.
+async fn withdraw(config: &Config, owner: &str) -> bool {
+    let mut withdrawn = true;
+    for endpoint in config.endpoints() {
+        if let Err(error) = endpoint.reconcile(owner, &BTreeMap::new()).await {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                admin = %config.admin,
+                "could not withdraw previous web routes from Caddy; will retry on next start"
+            );
+            withdrawn = false;
+        }
+    }
+    withdrawn
+}
+/// Exits the previous generation's master if it is still the one recorded.
+/// Any other live master is retired by the services' orphan cleanup.
+async fn retire_master(runtime: &Runtime, profile: &ConnectionProfile, old: &Generation) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(meta) = fs::symlink_metadata(runtime.socket()) else {
+        return Ok(());
+    };
+    if !(meta.file_type().is_socket()
+        && meta.dev() == old.master_device
+        && meta.ino() == old.master_inode
+        && runtime.transport_check(profile).await.is_ok())
+    {
+        return Ok(());
+    }
+    let check = tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime
+            .control_command("check")
+            .arg(&profile.target.ssh)
+            .output(),
+    )
+    .await??;
+    let expected = format!("(pid={})", old.master_pid);
+    if !(check.status.success()
+        && String::from_utf8_lossy(&check.stderr)
+            .split_whitespace()
+            .any(|token| token == expected))
+    {
+        return Ok(());
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime
+            .control_command("exit")
+            .arg(&profile.target.ssh)
+            .output(),
+    )
+    .await??;
+    ensure!(
+        result.status.success(),
+        "could not retire previous web SSH master"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while runtime.transport_check(profile).await.is_ok() {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "previous web SSH master did not exit"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+fn remove_upstreams(runtime: &Runtime, config: &Config, owner: &str) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = config.socket_directory.as_ref().unwrap_or(&runtime.dir);
+    let prefix = upstream_prefix(owner);
     if dir.is_dir() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -344,7 +428,6 @@ pub(super) async fn recover(runtime: &Runtime, profile: &ConnectionProfile) -> R
             }
         }
     }
-    fs::remove_file(journal)?;
     Ok(())
 }
 struct Registry {
@@ -662,16 +745,26 @@ impl Service {
             }
         });
         let service = Self { reg, task };
+        // Restoring after reload or transport loss is best effort: a site whose
+        // port, hostname or HTTPS preview no longer works drops only that site.
         for (name, (port, schemes)) in persistent {
-            let result = service
-                .reg
-                .lock()
-                .await
-                .add(name, *port, None, schemes)
-                .await;
-            if let Err(error) = result {
-                service.stop().await;
-                return Err(error);
+            let mut reg = service.reg.lock().await;
+            let schemes: Vec<Scheme> = schemes
+                .iter()
+                .copied()
+                .filter(|s| reg.config.allows(*s))
+                .collect();
+            if schemes.is_empty() {
+                tracing::warn!(site = %name, "previous site schemes are disabled; dropping it");
+                continue;
+            }
+            if let Err(error) = reg.add(name, *port, None, &schemes).await {
+                tracing::warn!(
+                    site = %name,
+                    port,
+                    error = format!("{error:#}"),
+                    "could not restore web site; dropping it"
+                );
             }
         }
         Ok(service)
@@ -702,6 +795,44 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unreachable_caddy_keeps_the_journal_without_failing_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime {
+            dir: root.path().join("work"),
+        };
+        fs::create_dir(&runtime.dir).unwrap();
+        // A closed loopback port: Caddy is not running.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config: Config = toml::from_str(&format!("admin='127.0.0.1:{port}'")).unwrap();
+        let generation = Generation {
+            config: config.clone(),
+            master_pid: 1,
+            master_inode: 0,
+            master_device: 0,
+        };
+        fs::write(
+            runtime.dir.join(JOURNAL),
+            serde_json::to_vec(&generation).unwrap(),
+        )
+        .unwrap();
+        let profile: ConnectionProfile = toml::from_str("[target]\nssh='example'").unwrap();
+        recover(&runtime, &profile).await;
+        let pending = runtime.dir.join(pending_name(&config).unwrap());
+        assert!(!runtime.dir.join(JOURNAL).exists());
+        assert!(pending.is_file());
+        // Still unreachable: kept for the next start.
+        recover(&runtime, &profile).await;
+        assert!(pending.is_file());
+        // An unreadable journal is reported and left in place, never fatal.
+        fs::write(runtime.dir.join(JOURNAL), b"not json").unwrap();
+        recover(&runtime, &profile).await;
+        assert!(runtime.dir.join(JOURNAL).is_file());
+    }
     #[test]
     fn scheme_policy_and_request_order() {
         use Scheme::{Http, Https};

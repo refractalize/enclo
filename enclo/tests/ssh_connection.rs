@@ -1039,3 +1039,77 @@ fn background_start_timeout_cleans_up() {
     let status: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(status["supervisor_running"], false);
 }
+
+#[test]
+#[ignore = "requires temporary sshd and local sockets"]
+fn start_after_a_killed_supervisor_retires_its_orphaned_transport() {
+    let mut f = Fixture::new();
+    f.start_sshd();
+    let http = f.start_http();
+    let port = unused_port();
+    // A leftover web journal for an unreachable Caddy must not block startup.
+    let caddy = unused_port();
+    let runtime = f.root.join("connections/profile");
+    fs::write(
+        f.root.join("profile.toml"),
+        format!("[target]\nssh='fixture'\nconfig='ssh_config'\n[[forwards]]\ndirection='local'\nspec='127.0.0.1:{port}:127.0.0.1:{http}'\n"),
+    )
+    .unwrap();
+    struct Stop(Command);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.output();
+        }
+    }
+    let mut stop = f.cli("connections");
+    stop.arg("stop");
+    let _stop = Stop(stop);
+    let started = f.cli("connections").arg("start").output().unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let status: serde_json::Value =
+        serde_json::from_slice(&f.cli("connections").arg("status").output().unwrap().stdout)
+            .unwrap();
+    let pid = status["supervisor_pid"].as_i64().unwrap() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    wait_for(|| unsafe { libc::kill(pid, 0) } != 0);
+    // The orphaned master still serves the forward.
+    assert!(http_get(port).ends_with("hello"));
+    fs::write(
+        runtime.join("web-generation.json"),
+        format!("{{\"config\":{{\"admin\":\"127.0.0.1:{caddy}\"}},\"master_pid\":1,\"master_inode\":0,\"master_device\":0}}"),
+    )
+    .unwrap();
+    let restarted = f.cli("connections").arg("start").output().unwrap();
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    assert!(!runtime.join("web-generation.json").exists());
+    assert!(fs::read_dir(&runtime).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("web-pending-")));
+    assert!(http_get(port).ends_with("hello"));
+    assert!(f
+        .cli("session")
+        .args(["--", "true"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(f
+        .cli("connections")
+        .arg("stop")
+        .output()
+        .unwrap()
+        .status
+        .success());
+}

@@ -16,6 +16,125 @@ use tokio::{
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub enabled: bool,
+    /// Host loopback ports the target may bind, as `"8000-8999"` or `3000`.
+    /// Empty allows any unprivileged port other than reserved host services.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_ports: Vec<PortRange>,
+}
+impl Config {
+    pub(super) fn validate(&self) -> Result<()> {
+        for range in &self.host_ports {
+            ensure!(
+                range.first >= MIN_HOST_PORT,
+                "services.tunnel.host_ports {range} includes privileged ports; use ports {MIN_HOST_PORT} or above"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Ports below this are never bound for the target, even when allowed.
+const MIN_HOST_PORT: u16 = 1024;
+/// Caddy's default admin endpoint, reserved even without web publishing.
+const CADDY_ADMIN_PORT: u16 = 2019;
+
+/// An inclusive host port range from `services.tunnel.host_ports`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "PortSpec", into = "String")]
+pub struct PortRange {
+    first: u16,
+    last: u16,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PortSpec {
+    Number(u16),
+    Text(String),
+}
+impl TryFrom<PortSpec> for PortRange {
+    type Error = String;
+    fn try_from(spec: PortSpec) -> Result<Self, String> {
+        let text = match spec {
+            PortSpec::Number(port) => port.to_string(),
+            PortSpec::Text(text) => text,
+        };
+        let port = |s: &str| {
+            s.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| {
+                    format!("invalid tunnel host port range {text:?}: use PORT or FIRST-LAST")
+                })
+        };
+        let (first, last) = match text.split_once('-') {
+            Some((first, last)) => (port(first)?, port(last)?),
+            None => (port(&text)?, port(&text)?),
+        };
+        if first > last {
+            return Err(format!(
+                "invalid tunnel host port range {text:?}: FIRST exceeds LAST"
+            ));
+        }
+        Ok(Self { first, last })
+    }
+}
+impl From<PortRange> for String {
+    fn from(range: PortRange) -> Self {
+        range.to_string()
+    }
+}
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// Which host loopback ports the target may ask the supervisor to bind.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Policy {
+    allowed: Vec<PortRange>,
+    reserved: Vec<u16>,
+}
+impl Policy {
+    pub(super) fn new(config: &Config, reserved: impl IntoIterator<Item = u16>) -> Self {
+        let mut reserved: Vec<u16> = reserved.into_iter().collect();
+        reserved.push(CADDY_ADMIN_PORT);
+        reserved.sort_unstable();
+        reserved.dedup();
+        Self {
+            allowed: config.host_ports.clone(),
+            reserved,
+        }
+    }
+    fn check(&self, host: u16) -> Result<()> {
+        ensure!(
+            host >= MIN_HOST_PORT,
+            "host port {host} is privileged; tunnels use host ports {MIN_HOST_PORT} or above"
+        );
+        ensure!(
+            !self.reserved.contains(&host),
+            "host port {host} is reserved for a host service"
+        );
+        ensure!(
+            self.allowed.is_empty()
+                || self
+                    .allowed
+                    .iter()
+                    .any(|r| (r.first..=r.last).contains(&host)),
+            "host port {host} is not allowed by services.tunnel.host_ports ({})",
+            self.allowed
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -81,6 +200,7 @@ async fn relay(listener: TcpListener, socket: PathBuf) {
 struct Registry {
     runtime: Runtime,
     target: String,
+    policy: Policy,
     tunnels: BTreeMap<u16, Tunnel>,
     next_socket: u64,
 }
@@ -109,6 +229,7 @@ impl Registry {
         Ok(())
     }
     async fn add(&mut self, host: u16, target: u16, leased: bool) -> Result<String> {
+        self.policy.check(host)?;
         if let Some(tunnel) = self.tunnels.get(&host) {
             ensure!(
                 !leased && !tunnel.leased && tunnel.target_port == target,
@@ -260,6 +381,7 @@ impl Service {
     pub(super) async fn start(
         runtime: &Runtime,
         target: &str,
+        policy: Policy,
         persistent: &BTreeMap<u16, u16>,
     ) -> Result<Self> {
         let path = runtime.dir.join("tunnel-control");
@@ -282,11 +404,21 @@ impl Service {
         let mut registry = Registry {
             runtime: runtime.clone(),
             target: target.into(),
+            policy,
             tunnels: BTreeMap::new(),
             next_socket: 0,
         };
+        // Restoring after reload or transport loss is best effort: a port taken
+        // meanwhile, or no longer allowed, drops only that tunnel.
         for (&host, &target_port) in persistent {
-            registry.add(host, target_port, false).await?;
+            if let Err(error) = registry.add(host, target_port, false).await {
+                tracing::warn!(
+                    host_port = host,
+                    target_port,
+                    error = format!("{error:#}"),
+                    "could not restore tunnel; dropping it"
+                );
+            }
         }
         let registry = Arc::new(Mutex::new(registry));
         let shared = registry.clone();
@@ -329,5 +461,63 @@ impl Service {
         }
         let _ = fs::remove_file(reg.runtime.dir.join("tunnel-control"));
         persistent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_port_ranges_parse_and_round_trip() {
+        let config: Config =
+            toml::from_str("enabled = true\nhost_ports = ['8000-8999', 3000, ' 4000 ']").unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config
+                .host_ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["8000-8999", "3000", "4000"]
+        );
+        assert_eq!(
+            toml::to_string(&config).unwrap(),
+            "enabled = true\nhost_ports = [\"8000-8999\", \"3000\", \"4000\"]\n"
+        );
+        // Profiles without the setting keep their previous serialized form.
+        let plain: Config = toml::from_str("enabled = true").unwrap();
+        assert_eq!(toml::to_string(&plain).unwrap(), "enabled = true\n");
+        for invalid in ["'0'", "'9-8'", "'a'", "'1-'", "'70000'", "-1"] {
+            assert!(
+                toml::from_str::<Config>(&format!("enabled = true\nhost_ports = [{invalid}]"))
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+        let privileged: Config =
+            toml::from_str("enabled = true\nhost_ports = ['80-9000']").unwrap();
+        assert!(privileged.validate().is_err());
+    }
+
+    #[test]
+    fn policy_rejects_privileged_reserved_and_unlisted_ports() {
+        let open = Policy::new(&toml::from_str("enabled = true").unwrap(), [2999]);
+        open.check(8080).unwrap();
+        open.check(1024).unwrap();
+        for port in [1, 22, 80, 443, 1023, CADDY_ADMIN_PORT, 2999] {
+            assert!(open.check(port).is_err(), "{port}");
+        }
+        let listed = Policy::new(
+            &toml::from_str("enabled = true\nhost_ports = ['8000-8999', '3000', '2000-2100']")
+                .unwrap(),
+            [],
+        );
+        for port in [8000, 8999, 3000, 2000, 2100] {
+            listed.check(port).unwrap();
+        }
+        for port in [7999, 9000, 3001, 5432, CADDY_ADMIN_PORT] {
+            assert!(listed.check(port).is_err(), "{port}");
+        }
     }
 }

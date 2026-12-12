@@ -338,6 +338,37 @@ Automatic dependent-supervisor shutdown is not implemented yet.
 
 The optional web service publishes HTTP applications on target loopback through host-local Caddy URLs. The connection supervisor manages the SSH forwards and process-owned leases. See [web publishing](web-publishing.md) for the connection profile and Caddy setup.
 
+If Caddy is unreachable when services start, routes left by an earlier
+generation cannot be withdrawn. Startup logs a warning, keeps that generation's
+record (`web-pending-*.json` in the runtime directory) and retries on later
+starts; other services start normally, including when the profile no longer has
+`[services.web]`. Its data sockets are already closed, so stale routes only fail.
+
+Sites and tunnels that were published when services reload or reconnect are
+restored best effort: one whose port is now taken, whose hostname is owned
+elsewhere, or whose HTTPS preview fails verification is dropped with a warning,
+and the rest are restored.
+
+## Tunnels
+
+Raw TCP tunnels bind host loopback ports for target ports:
+
+```toml
+[services.tunnel]
+enabled = true
+# Optional: the host ports the target may request. Unset allows any port
+# from 1024 up, except reserved ones.
+host_ports = ["8000-8999", 3000]
+```
+
+From the target run `enclo tunnel start 8900 --host-port 9000`; `enclo tunnel
+list` shows the bound addresses and `enclo tunnel stop --host-port 9000` releases
+them. The target chooses the host port, so the supervisor never binds privileged
+ports (below 1024) or the Caddy admin port (2019, and `services.web.admin`'s port
+when web publishing is configured), whatever `host_ports` allows. Entries are a
+port or an inclusive `FIRST-LAST` range, each 1024 or above. Tunnels require the
+target client.
+
 ## Managed secrets and proxy services
 
 The connection supervisor now owns the host `enclo-secrets` process and its
@@ -382,13 +413,26 @@ then on PATH. Credential backends and the macOS approval dialog are resolved
 beside `enclo-secrets`, then on PATH; their working directory is the secrets
 policy directory.
 
-Secrets, web publishing, tunnels, agent skills and shims use the target client:
-the installed build in `share/enclo/targets/TRIPLE` for this machine's
-architecture (a static musl build, or on Linux also the native gnu build), or in
-a build tree the `enclo-container-client` beside `enclo`. It is not configurable,
-so targets must share this machine's architecture, as local containers do;
-startup checks that the uploaded client runs there. Without an installed client,
-secrets still reach `enclo session` shells through `ENCLO_SECRETS_SOCKET`.
+Secrets, web publishing, tunnels, agent skills and shims use the target client.
+By default this is an installed build in `share/enclo/targets/TRIPLE` (a static
+musl build, or a gnu build), or in a build tree the `enclo-container-client`
+beside `enclo`. Startup asks the target for `uname -m`: a target with this
+machine's architecture, as local containers have, uses the native build; another
+architecture uses the installed `targets/ARCH-unknown-linux-musl` (or `-gnu`)
+build for it, and startup fails naming the target's architecture when none is
+installed. `enclo-web` and `enclo-tunnel` come from the same directory.
+
+To use another build, for example for a different libc, set an override:
+
+```toml
+[services]
+client_binary = "/path/to/enclo-container-client" # relative to this profile
+```
+
+Helpers are then taken from beside that file. `[services.secrets] client_binary`
+is accepted as an older spelling; set only one. Startup checks that the uploaded
+client runs on the target. Without a client, secrets still reach `enclo session`
+shells through `ENCLO_SECRETS_SOCKET`.
 
 Startup validates the policy and CA, starts the host service, and establishes SSH
 remote forwards. The host HTTP listener binds an allocated `127.0.0.1` port,
@@ -540,13 +584,25 @@ fresh service credentials and remote paths, so open a new session to pick up the
 new environment; existing shells are not modified. Private remote files are
 removed on normal shutdown when the machine is reachable. If it is unreachable,
 that generation's `/tmp/enclo-svc.*` directory can remain, but its tunnels and host
-processes are stopped. SIGKILL/crash cleanup and automatic reconnection remain
-future work.
+processes are stopped. Every teardown step runs even when an earlier one fails;
+stop then reports all failures together.
+
+If the supervisor itself is killed (SIGKILL, the OOM killer), its SSH master and
+secrets process group outlive it. The next supervisor holds the services lock,
+which the kernel releases however its previous owner exited, so a live transport
+at the connection's control socket can only be an orphan: startup retires it with
+`ssh -O exit` and continues. The secrets group is recorded in
+`host-services-group.json`; startup stops it only while its leader is still the
+`enclo-secrets` process started for that recorded generation, then removes that
+generation's `hs-*` directory. The crashed generation's remote `/tmp/enclo-svc.*`
+directory remains; its published settings are replaced when services start again.
+Automatic reconnection remains future work.
 
 Host runtime files live under `connections/work/`:
 
 ```text
 host-services.log         # owner-only diagnostics in file logging mode
+host-services-group.json  # running secrets process group, for crash cleanup
 hs-<generation>/          # owner-only; removed when that generation stops
     config.toml           # loaded policy snapshot with resolved TLS paths
     sock                  # filtered secrets socket, when enabled
@@ -583,7 +639,11 @@ sessions unless forced. A failed shutdown preserves remaining resources for retr
 The library serializes explicit lifecycle operations. Its drivers implement
 readiness checks and retryable cleanup. The foreground SSH supervisor detects
 transport exit. A separate local IPC registry tracks shell processes independently
-of the service transport. Automatic reconnection remains future work. Losing a service connection never triggers a shell or machine stop.
+of the service transport. A supervisor that crashed leaves its transport and
+secrets processes behind; the next start detects that their owner is gone through
+the services lock (never PID files) and retires them before starting a fresh
+generation. Automatic reconnection remains future work. Losing a service
+connection never triggers a shell or machine stop.
 
 ## Configuration boundary
 

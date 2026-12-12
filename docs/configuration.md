@@ -36,6 +36,11 @@ host = "dev"
 ```
 
 For an external machine, use `[target] ssh = "my-ssh-alias"` instead of `host`.
+Connection services that run the target client use the installed build for the
+target's architecture; `[services] client_binary = "PATH"` overrides it. Tunnels
+(`[services.tunnel]`) can restrict the host ports a target may bind with
+`host_ports = ["8000-8999", 3000]`; privileged ports and the Caddy admin port are
+always refused. See the [SSH guide](ssh-environments.md#tunnels).
 Use a systemd-capable image and `[systemd] enabled = true` for multi-service
 containers and nested Podman. Enclo warns when nested Podman is enabled without
 systemd; it does not add its own runtime tmpfs mount.
