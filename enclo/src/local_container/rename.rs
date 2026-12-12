@@ -27,6 +27,9 @@ pub struct RenameReport {
     pub connections: Vec<PathBuf>,
     /// Symlinked or unparsable profiles that still name the old host.
     pub unchanged_connections: Vec<PathBuf>,
+    /// Aliases `host export --add` wrote to ~/.ssh/config for the old name.
+    /// They refer to the old state directory and must be exported again.
+    pub exported_ssh_aliases: Vec<String>,
 }
 
 struct Planned {
@@ -42,6 +45,35 @@ fn absent(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(e.into()),
     }
+}
+
+const LOCK_FILE: &str = "lifecycle.lock";
+
+/// A state directory that is absent, or holds only a lifecycle lock (left by
+/// taking the host's lock, including in an earlier failed rename).
+fn unused_state(path: &Path) -> Result<bool> {
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            for entry in entries {
+                if entry?.file_name() != LOCK_FILE {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Everything done so far, so a failed rename can be undone in reverse order.
+#[derive(Default)]
+struct Undo {
+    volumes: Vec<String>,
+    /// Entries moved from the old state directory to the new one.
+    state: Vec<std::ffi::OsString>,
+    profile_linked: bool,
+    profile_unlinked: bool,
 }
 
 impl LocalContainer {
@@ -64,13 +96,24 @@ impl LocalContainer {
         } else {
             new.config()?;
         }
-        ensure!(
-            absent(&new.state)?,
-            "state for host '{}' already exists at {}; remove it or choose another name",
-            new.name,
-            new.state.display()
-        );
-        let _lock = self.lock()?;
+        let state_taken = || {
+            anyhow::anyhow!(
+                "state for host '{}' already exists at {}; remove it or choose another name",
+                new.name,
+                new.state.display()
+            )
+        };
+        ensure!(unused_state(&new.state)?, state_taken());
+        // Hold both hosts' locks so neither can be started meanwhile. Take
+        // them in name order so opposite renames cannot deadlock.
+        let (_first, _second) = if self.name < new.name {
+            let first = self.lock().await?;
+            (first, new.lock().await?)
+        } else {
+            let first = new.lock().await?;
+            (first, self.lock().await?)
+        };
+        ensure!(unused_state(&new.state)?, state_taken());
         let exists = podman()
             .args(["container", "exists", &new.podman_name])
             .status()
@@ -81,53 +124,54 @@ impl LocalContainer {
             new.name
         );
         let existing = self.inspect().await?;
-        if let Some(value) = &existing {
-            ensure!(
-                value["State"]["Running"] != true,
-                "host '{}' is running; stop it first with enclo host stop {}",
-                self.name,
-                self.name
-            );
-        }
-        let planned = self.plan_volume_copies(new).await?;
-
-        // Preflight complete. The container is only a writable layer over the
-        // image; recreation discards it in the same way.
-        let removed_container = match existing {
+        let removed_container = match &existing {
             Some(value) => {
-                let id = self.endpoint(&value)?.container_id;
-                self.remove_locked(false).await?;
-                Some(id)
+                ensure!(
+                    value["State"]["Running"] != true,
+                    "host '{}' is running; stop it first with enclo host stop {}",
+                    self.name,
+                    self.name
+                );
+                Some(self.endpoint(value)?.container_id)
             }
             None => None,
         };
-        let mut volumes: Vec<&Planned> = Vec::new();
-        for volume in &planned {
-            if let Err(error) = new.copy_volume(volume).await {
-                // Leave no partial copies so the rename can simply be retried.
-                for created in volumes.iter().copied().chain([volume]) {
-                    let _ = output(podman().args(["volume", "rm", &created.to])).await;
-                }
+        let planned = self.plan_volume_copies(new).await?;
+        let exported_ssh_aliases = self.exported_aliases();
+
+        // Preflight complete. Do the reversible steps first and remove the old
+        // container (only a writable layer over the image, which recreation
+        // discards in the same way) last, undoing everything if any step fails.
+        let mut undo = Undo::default();
+        let result = self
+            .rename_steps(
+                new,
+                &planned,
+                move_profile,
+                removed_container.as_deref(),
+                &mut undo,
+            )
+            .await;
+        if let Err(error) = result {
+            let problems = self.undo_rename(new, &undo).await;
+            if problems.is_empty() {
+                let _ = fs::remove_file(new.state.join(LOCK_FILE));
+                let _ = fs::remove_dir(&new.state);
                 return Err(error.context(format!(
-                    "copy volume {} to {}; original volumes are unchanged",
-                    volume.from, volume.to
+                    "rename of host '{}' failed and was undone; nothing was changed",
+                    self.name
                 )));
             }
-            volumes.push(volume);
+            return Err(error.context(format!(
+                "rename of host '{}' failed and could not be fully undone; repair by hand:\n  {}",
+                self.name,
+                problems.join("\n  ")
+            )));
         }
-
-        let state_directory = if absent(&self.state)? {
-            None
-        } else {
-            fs::rename(&self.state, &new.state).context("move persistent host state")?;
-            Some(new.state.clone())
-        };
-        if move_profile {
-            // Link then unlink so an existing profile is never replaced. A
-            // symlinked profile is moved as a symlink.
-            fs::hard_link(&self.config, &new.config).context("create renamed host profile")?;
-            fs::remove_file(&self.config)?;
-        } else if !absent(&self.config)? {
+        // Committed. The old state directory now holds only its lock.
+        let _ = fs::remove_file(self.state.join(LOCK_FILE));
+        let _ = fs::remove_dir(&self.state);
+        if !move_profile && !absent(&self.config)? {
             eprintln!(
                 "Warning: {} still exists; remove it from its source, or `enclo host start {}` will create a new, empty host",
                 self.config.display(),
@@ -135,24 +179,115 @@ impl LocalContainer {
             );
         }
         let _ = fs::remove_file(self.dir.join("endpoint.json"));
-        let (connections, unchanged_connections) = self.retarget_connections(&new.name)?;
+        let (connections, unchanged_connections) = self
+            .retarget_connections(&new.name)
+            .with_context(|| format!("host renamed to '{}', but updating connection profiles failed; set [target] host = \"{}\" in them", new.name, new.name))?;
         Ok(RenameReport {
             from: self.name.clone(),
             to: new.name.clone(),
             removed_container,
-            volumes: volumes
+            volumes: planned
                 .into_iter()
                 .map(|v| CopiedVolume {
-                    name: v.name.clone(),
-                    from: v.from.clone(),
-                    to: v.to.clone(),
+                    name: v.name,
+                    from: v.from,
+                    to: v.to,
                 })
                 .collect(),
-            state_directory,
+            state_directory: Some(new.state.clone()),
             profile_moved: move_profile,
             connections,
             unchanged_connections,
+            exported_ssh_aliases,
         })
+    }
+
+    async fn rename_steps(
+        &self,
+        new: &LocalContainer,
+        planned: &[Planned],
+        move_profile: bool,
+        container: Option<&str>,
+        undo: &mut Undo,
+    ) -> Result<()> {
+        for volume in planned {
+            // Record before creating: a failed copy may leave a partial volume.
+            undo.volumes.push(volume.to.clone());
+            new.copy_volume(volume)
+                .await
+                .with_context(|| format!("copy volume {} to {}", volume.from, volume.to))?;
+        }
+        // The new directory exists (it holds the new host's lock): move the
+        // entries, not the directory, keeping the old lock where it is.
+        let mut entries: Vec<_> = fs::read_dir(&self.state)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<_>>()?;
+        entries.retain(|name| name != LOCK_FILE);
+        entries.sort();
+        for name in entries {
+            fs::rename(self.state.join(&name), new.state.join(&name)).with_context(|| {
+                format!(
+                    "move persistent host state {} to {}",
+                    self.state.join(&name).display(),
+                    new.state.display()
+                )
+            })?;
+            undo.state.push(name);
+        }
+        if move_profile {
+            // Link then unlink so an existing profile is never replaced. A
+            // symlinked profile is moved as a symlink.
+            fs::hard_link(&self.config, &new.config).context("create renamed host profile")?;
+            undo.profile_linked = true;
+            fs::remove_file(&self.config).context("remove the old host profile")?;
+            undo.profile_unlinked = true;
+        }
+        if let Some(id) = container {
+            // Never --force: a container started outside enclo meanwhile
+            // makes this fail, and the rename is undone.
+            output(podman().args(["rm", id]))
+                .await
+                .context("remove the old container")?;
+        }
+        Ok(())
+    }
+
+    /// Reverse the recorded steps; returns what could not be restored.
+    async fn undo_rename(&self, new: &LocalContainer, undo: &Undo) -> Vec<String> {
+        let mut problems = Vec::new();
+        if undo.profile_unlinked {
+            if let Err(e) = fs::hard_link(&new.config, &self.config) {
+                problems.push(format!(
+                    "restore {} from {}: {e}",
+                    self.config.display(),
+                    new.config.display()
+                ));
+            }
+        }
+        if undo.profile_linked && problems.is_empty() {
+            if let Err(e) = fs::remove_file(&new.config) {
+                problems.push(format!("remove {}: {e}", new.config.display()));
+            }
+        }
+        for name in undo.state.iter().rev() {
+            if let Err(e) = fs::rename(new.state.join(name), self.state.join(name)) {
+                problems.push(format!(
+                    "move {} back to {}: {e}",
+                    new.state.join(name).display(),
+                    self.state.display()
+                ));
+            }
+        }
+        for volume in undo.volumes.iter().rev() {
+            let exists = podman().args(["volume", "exists", volume]).status().await;
+            if exists.is_ok_and(|s| s.code() == Some(1)) {
+                continue;
+            }
+            if let Err(e) = output(podman().args(["volume", "rm", volume])).await {
+                problems.push(format!("remove copied volume {volume}: {e:#}"));
+            }
+        }
+        problems
     }
 
     /// Every volume owned by this host, configured or not, by ownership label.

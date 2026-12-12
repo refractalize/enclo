@@ -558,7 +558,7 @@ mv .enclo-init/central.tmp .enclo-init/central
             .into_iter()
             .find(|item| item.name == name)
             .context("instance volume is not configured")?;
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let value = self
             .inspect()
             .await?

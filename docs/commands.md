@@ -33,7 +33,38 @@ status, not a listing of every process inside a container.
 
 Queries never start a host or supervisor. A failed source leaves the other results
 visible, adds an error, and returns exit code 1. Host queries time out after five
-seconds; each service query times out after two seconds.
+seconds; each service query times out after two seconds. A session owner that does
+not answer within five seconds, or answers with invalid data, is reported as a
+`sessions/CONNECTION/ID` error while the other sessions are still listed. `sessions
+list` warns about such owners on stderr; `sessions stop --all` reports them as
+failures.
+
+## Host lifecycle
+
+Lifecycle operations on one host (`start`, `stop`, `restart`, `recreate`, `remove`,
+`rename`, `export`, `init`) are serialized by a lock in its persistent state
+directory, shared across runtime directories. A second operation waits for the
+first, printing `Waiting for another lifecycle operation on host 'NAME' to
+finish...`, and gives up after 30 minutes. Connection services and sessions
+resolving the host's SSH endpoint take the lock shared, so they wait for a host
+start in progress instead of failing, and do not block each other.
+
+The first `host start` pulls the image when it is not present locally, before
+creating the container, showing Podman's progress on stderr; stdout carries only
+the JSON result. `host recreate` does the same before removing the old container,
+which is kept if the pull fails.
+
+`host stop` and `host restart` refuse while sessions may be using the host, unless
+`--force` is given. A session counts when its target is the host's internal alias,
+an alias `host export --add` wrote for it (or the default `enclo-NAME`), or any
+alias that OpenSSH resolves (`ssh -G`, with the connection's `[target] config`) to
+the host's loopback SSH port. A session owner that does not answer is counted unless
+its connection profile under the configuration directory targets another host; its
+target cannot otherwise be ruled out. The error lists the sessions involved.
+
+`host restart` and `host recreate` stop the connection services that use the host,
+then restart them after the machine step. They are restarted even when that step
+fails, as long as the host is running afterward; both failures are reported.
 
 Global `--config-dir` and `--state-dir` options remain supported. See the
 [SSH guide](ssh-environments.md) for configuration precedence and lifecycle details.

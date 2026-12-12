@@ -7,16 +7,19 @@ pub mod instance_volumes;
 mod rename;
 mod ssh_export;
 use anyhow::{bail, ensure, Context, Result};
+use engine::podman;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    os::{
+        fd::AsFd,
+        unix::{fs::OpenOptionsExt, io::AsRawFd},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
-use engine::podman;
 use tokio::{io::AsyncWriteExt, process::Command};
 
 #[derive(Deserialize, Serialize)]
@@ -118,31 +121,67 @@ impl Systemd {
             script.push_str("exec /sbin/init\n");
             script
         } else {
-            String::from("set -eu\nssh-keygen -A\nmkdir -p /run/sshd\nsh /run/enclo-ssh/sshd-path.sh\ntouch /run/enclo-ssh-prepared\nexec /usr/sbin/sshd -D -e -f /run/enclo-ssh/sshd_config\n")
+            format!("set -eu\nssh-keygen -A\nmkdir -p /run/sshd\nsh /run/enclo-ssh/sshd-path.sh\ntouch /run/enclo-ssh-prepared\nexec {SSHD} -D -e -f {SSHD_RUNTIME_CONFIG}\n")
         }
     }
 }
-/// Runtime file that `sshd_config` includes; written in the container before sshd starts.
-const SSHD_PATH_CONF: &str = "/run/enclo-sshd-path.conf";
+/// sshd's configuration as written to the read-only bootstrap mount.
+const SSHD_BASE_CONFIG: &str = "/run/enclo-ssh/sshd_config";
+/// The configuration sshd runs with: the base plus, when this sshd accepts it,
+/// a session PATH. Written in the container before each sshd start.
+const SSHD_RUNTIME_CONFIG: &str = "/run/enclo-sshd_config";
+/// Present while the running sshd ignores the session PATH (see `sshd_path_script`).
+const SSHD_PATH_SKIPPED: &str = "/run/enclo-sshd-path-skipped";
+const SSHD: &str = "/usr/sbin/sshd";
 
 fn sshd_config(user: &str) -> String {
-    format!("Port 22\nListenAddress 0.0.0.0\nHostKey /etc/ssh/ssh_host_ed25519_key\nAuthorizedKeysFile /run/enclo-ssh/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin prohibit-password\nAllowUsers {user}\nAllowTcpForwarding yes\nAllowStreamLocalForwarding yes\nGatewayPorts no\nStrictModes yes\nPidFile /run/enclo-sshd.pid\nSubsystem sftp internal-sftp\nInclude {SSHD_PATH_CONF}\n")
+    format!("Port 22\nListenAddress 0.0.0.0\nHostKey /etc/ssh/ssh_host_ed25519_key\nAuthorizedKeysFile /run/enclo-ssh/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin prohibit-password\nAllowUsers {user}\nAllowTcpForwarding yes\nAllowStreamLocalForwarding yes\nGatewayPorts no\nStrictModes yes\nPidFile /run/enclo-sshd.pid\nSubsystem sftp internal-sftp\n")
 }
 
-/// Root script run before sshd: put the SSH user's `~/.local/bin` first on PATH
-/// for every SSH session, including non-interactive commands that read no shell
-/// profile. The installed container client keeps `enclo` and its `gh` proxy shim
-/// there. sshd's own default PATH omits it and SetEnv cannot expand `~`, so the
-/// home directory is resolved in the container. Unusual home paths are skipped
-/// rather than risk an sshd configuration that fails to parse.
-fn sshd_path_script(user: &str, output: &str) -> String {
+/// Session PATH: the SSH user's `~/.local/bin` first, then the usual system
+/// directories, including the sbin directories that sshd's default PATH has.
+fn session_path(home: &str) -> String {
+    format!("{home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+}
+
+/// Root script run before every sshd start. It writes the configuration sshd
+/// runs with, putting the SSH user's `~/.local/bin` first on PATH for every
+/// SSH session, including non-interactive commands that read no shell
+/// profile. The installed container client keeps `enclo` and its proxy shims
+/// there. sshd's own default PATH omits it and SetEnv cannot expand `~`, so
+/// the home directory is resolved in the container.
+///
+/// SetEnv needs OpenSSH 7.8 or later (Ubuntu 18.04 and CentOS 7 ship older
+/// versions). The candidate is checked with `sshd -t` and the base
+/// configuration is used unchanged, with a warning, when it is rejected, so
+/// SSH access never depends on it. Unusual home paths are skipped for the
+/// same reason. The script always leaves a usable configuration.
+fn sshd_path_script(user: &str, base: &str, output: &str, skipped: &str, sshd: &str) -> String {
+    let path = session_path("$home");
     format!(
-        "home=$(getent passwd '{user}' | cut -d: -f6) || home=\n\
+        "umask 077\n\
+         rm -f '{skipped}'\n\
+         cat '{base}' > '{output}.tmp' && mv -f '{output}.tmp' '{output}' || exit 1\n\
+         home=$(getent passwd '{user}' | cut -d: -f6) || home=\n\
          case \"$home\" in\n\
-         /*[!A-Za-z0-9_./-]*) ;;\n\
-         /*) printf 'SetEnv \"PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin\"\\n' \"$home\" ;;\n\
-         esac > '{output}'\n"
+         /*[!A-Za-z0-9_./-]*) exit 0 ;;\n\
+         /*) ;;\n\
+         *) exit 0 ;;\n\
+         esac\n\
+         {{ cat '{base}' && printf 'SetEnv \"PATH=%s\"\\n' \"{path}\"; }} > '{output}.tmp' || exit 0\n\
+         if '{sshd}' -t -f '{output}.tmp' >/dev/null 2>&1; then\n\
+         mv -f '{output}.tmp' '{output}'\n\
+         else\n\
+         rm -f '{output}.tmp'\n\
+         echo 'enclo: sshd rejected SetEnv (it requires OpenSSH 7.8 or later); SSH sessions use the default PATH, without ~/.local/bin' >&2\n\
+         touch '{skipped}'\n\
+         fi\n\
+         exit 0\n"
     )
+}
+
+fn sshd_unit() -> String {
+    format!("[Unit]\nDescription=Enclo SSH access\nAfter=network.target\n[Service]\nExecStartPre=/usr/bin/mkdir -p /run/sshd\nExecStartPre=/bin/sh /run/enclo-ssh/sshd-path.sh\nExecStart={SSHD} -D -e -f {SSHD_RUNTIME_CONFIG}\nRestart=on-failure\nKillMode=process\n[Install]\nWantedBy=multi-user.target\n")
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -155,6 +194,10 @@ pub struct Endpoint {
     pub home: Option<instance_volumes::VolumeMount>,
     pub instance_volumes: Vec<instance_volumes::InstanceVolumeSpec>,
 }
+
+/// How long a host operation waits for another one on the same host. A first
+/// start can include an image pull and slow initialization hooks.
+const LOCK_WAIT: Duration = Duration::from_secs(30 * 60);
 
 pub struct LocalContainer {
     name: String,
@@ -206,7 +249,18 @@ impl LocalContainer {
             dir,
         })
     }
-    fn lock(&self) -> Result<File> {
+    /// Exclusive lifecycle lock (start, stop, recreate, rename, ...). Waits for
+    /// an operation already in progress, such as a long first start, instead
+    /// of failing.
+    async fn lock(&self) -> Result<File> {
+        self.lock_with(libc::LOCK_EX).await
+    }
+    /// Shared lock for reading a consistent endpoint: concurrent resolutions
+    /// proceed together but wait for any lifecycle operation to finish.
+    async fn lock_shared(&self) -> Result<File> {
+        self.lock_with(libc::LOCK_SH).await
+    }
+    async fn lock_with(&self, operation: libc::c_int) -> Result<File> {
         use std::os::unix::fs::DirBuilderExt;
         // Create the chosen application root, then validate every managed level.
         fs::DirBuilder::new()
@@ -229,11 +283,33 @@ impl LocalContainer {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(self.state.join("lifecycle.lock"))?;
-        ensure!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "container lifecycle operation already in progress"
-        );
-        Ok(file)
+        let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+        let mut announced = false;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+                return Ok(file);
+            }
+            let error = std::io::Error::last_os_error();
+            ensure!(
+                error.kind() == std::io::ErrorKind::WouldBlock,
+                "lock host '{}': {error}",
+                self.name
+            );
+            if !announced {
+                eprintln!(
+                    "Waiting for another lifecycle operation on host '{}' to finish...",
+                    self.name
+                );
+                announced = true;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "container lifecycle operation already in progress on host '{}'; gave up after {} minutes",
+                self.name,
+                LOCK_WAIT.as_secs() / 60
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
     fn config(&self) -> Result<Config> {
         let mut config: Config = toml::from_str(&fs::read_to_string(&self.config).with_context(|| format!("read {}", self.config.display()))?).context("local SSH container config requires [container] and [ssh]; legacy modules are not supported by this backend")?;
@@ -262,7 +338,10 @@ impl LocalContainer {
         }
         config.systemd.validate()?;
         if let Some(limit) = config.container.pids_limit {
-            ensure!(limit == -1 || limit > 0, "container.pids_limit must be positive or -1 for unlimited");
+            ensure!(
+                limit == -1 || limit > 0,
+                "container.pids_limit must be positive or -1 for unlimited"
+            );
         }
         if let Some(hostname) = &config.container.hostname {
             ensure!(
@@ -352,7 +431,7 @@ impl LocalContainer {
     pub async fn start(&self) -> Result<Endpoint> {
         // Parse before touching Podman, including for already-existing machines.
         let config = self.config()?;
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         self.start_locked(config).await
     }
     async fn start_locked(&self, config: Config) -> Result<Endpoint> {
@@ -391,6 +470,10 @@ impl LocalContainer {
                 "container bootstrap is not in this persistent state directory; use its original --state-dir or enclo host recreate to migrate"
             );
         }
+        if existing.is_none() {
+            // Before probing the image for accounts or creating a container.
+            ensure_image(&config.container.image).await?;
+        }
         let volumes = self
             .plan_instance_volumes(&config, existing.as_ref())
             .await?;
@@ -411,7 +494,13 @@ impl LocalContainer {
         atomic_write(bootstrap.join("sshd_config"), sshd_config(&config.ssh.user))?;
         atomic_write(
             bootstrap.join("sshd-path.sh"),
-            sshd_path_script(&config.ssh.user, SSHD_PATH_CONF),
+            sshd_path_script(
+                &config.ssh.user,
+                SSHD_BASE_CONFIG,
+                SSHD_RUNTIME_CONFIG,
+                SSHD_PATH_SKIPPED,
+                SSHD,
+            ),
         )?;
         atomic_write(bootstrap.join("boot.sh"), config.systemd.bootstrap())?;
         if let Some(value) = &existing {
@@ -475,7 +564,8 @@ impl LocalContainer {
             if let Some(limit) = config.container.pids_limit {
                 cmd.arg(format!("--pids-limit={limit}"));
             }
-            cmd.arg("--tz").arg(engine::timezone(config.container.timezone.as_deref()));
+            cmd.arg("--tz")
+                .arg(engine::timezone(config.container.timezone.as_deref()));
             if config.systemd.enabled {
                 cmd.arg("--systemd=always");
             } else {
@@ -594,7 +684,10 @@ impl LocalContainer {
             output(podman().args(["exec", "--user=0", id, "ssh-keygen", "-A"]))
                 .await
                 .context("image must contain OpenSSH server and ssh-keygen")?;
-            let unit = b"[Unit]\nDescription=Enclo SSH access\nAfter=network.target\n[Service]\nExecStartPre=/usr/bin/mkdir -p /run/sshd\nExecStartPre=-/bin/sh /run/enclo-ssh/sshd-path.sh\nExecStart=/usr/sbin/sshd -D -e -f /run/enclo-ssh/sshd_config\nRestart=on-failure\nKillMode=process\n[Install]\nWantedBy=multi-user.target\n";
+            // The unit lives in the writable layer and starts at boot, so a
+            // container created by an older enclo keeps an older unit until it
+            // is rewritten here. Restart only when it changed; KillMode=process
+            // keeps existing SSH sessions alive across the restart.
             let mut cmd = podman();
             cmd.args([
                 "exec",
@@ -603,30 +696,61 @@ impl LocalContainer {
                 id,
                 "sh",
                 "-c",
-                "cat > /etc/systemd/system/enclo-sshd.service",
+                "unit=/etc/systemd/system/enclo-sshd.service; new=$(cat); \
+                 old=$(cat \"$unit\" 2>/dev/null) || old=; \
+                 [ \"$old\" = \"$new\" ] || { printf '%s\\n' \"$new\" > \"$unit\" && echo changed; }",
             ])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-            let mut child = cmd.spawn()?;
-            child.stdin.take().unwrap().write_all(unit).await?;
-            let result = child.wait_with_output().await?;
+            let mut child = cmd.kill_on_drop(true).spawn()?;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(sshd_unit().as_bytes())
+                .await?;
+            let result = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+                .await
+                .context("provisioning the SSH systemd unit timed out")??;
             ensure!(
                 result.status.success(),
                 "could not provision SSH systemd unit: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
-            output(podman().args(["exec", "--user=0", id, "systemctl", "daemon-reload"])).await?;
-            output(podman().args([
-                "exec",
-                "--user=0",
-                id,
-                "systemctl",
-                "enable",
-                "--now",
-                "enclo-sshd.service",
-            ]))
-            .await?;
+            if String::from_utf8_lossy(&result.stdout).trim() == "changed" {
+                output(podman().args(["exec", "--user=0", id, "systemctl", "daemon-reload"]))
+                    .await?;
+                output(podman().args([
+                    "exec",
+                    "--user=0",
+                    id,
+                    "systemctl",
+                    "enable",
+                    "enclo-sshd.service",
+                ]))
+                .await?;
+                output(podman().args([
+                    "exec",
+                    "--user=0",
+                    id,
+                    "systemctl",
+                    "restart",
+                    "enclo-sshd.service",
+                ]))
+                .await?;
+            } else {
+                output(podman().args([
+                    "exec",
+                    "--user=0",
+                    id,
+                    "systemctl",
+                    "enable",
+                    "--now",
+                    "enclo-sshd.service",
+                ]))
+                .await?;
+            }
         }
         self.setup_nested(&config, engine_uid, id).await?;
         let host_key = output(podman().args([
@@ -690,6 +814,15 @@ impl LocalContainer {
             ensure!(tokio::time::Instant::now() < deadline, "container SSH authentication failed; check the image's SSH user and container logs (enclo-sshd.service in systemd mode)");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        if output(podman().args(["exec", "--user=0", id, "test", "-e", SSHD_PATH_SKIPPED]))
+            .await
+            .is_ok()
+        {
+            eprintln!(
+                "Warning: host '{}' runs an sshd older than OpenSSH 7.8, which cannot set a session PATH; SSH commands use its default PATH, without ~/.local/bin, so the container client's programs must be called by full path",
+                self.name
+            );
+        }
         self.refresh_export_trust(&endpoint)?;
         atomic_write(
             self.dir.join("endpoint.json"),
@@ -698,12 +831,13 @@ impl LocalContainer {
         Ok(endpoint)
     }
     pub async fn resolve(&self, profile: &mut crate::connection::ConnectionProfile) -> Result<()> {
+        // Never call this while holding the lifecycle lock: it waits for it.
+        let _lock = self.lock_shared().await?;
         let endpoint = self
             .status()
             .await?
             .context("container does not exist; start it first")?;
         ensure!(endpoint.running, "container is stopped; start it first");
-        let _lock = self.lock()?;
         crate::connection_runtime::prepare(&self.dir)?;
         let config = self.write_ssh_config(&endpoint)?;
         // Port mapping is stable for a Podman container ID. Re-creation gets a
@@ -778,7 +912,7 @@ impl LocalContainer {
         Ok(text)
     }
     pub async fn remove(&self, force: bool) -> Result<()> {
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         self.remove_locked(force).await
     }
     async fn remove_locked(&self, force: bool) -> Result<()> {
@@ -799,17 +933,18 @@ impl LocalContainer {
     }
     pub async fn recreate(&self, force: bool) -> Result<Endpoint> {
         let config = self.config()?;
-        let _lock = self.lock()?;
-        // Preflight local image before discarding the existing writable layer.
-        output(podman().args(["image", "inspect", &config.container.image])).await
-            .context("recreate requires an available local image; build or pull it first (existing container retained)")?;
+        let _lock = self.lock().await?;
+        // Make the image available before discarding the existing writable layer.
+        ensure_image(&config.container.image)
+            .await
+            .context("recreate requires the container image; build or pull it first (existing container retained)")?;
         self.migrate_identity()?;
         self.plan_instance_volumes(&config, None).await?;
         self.remove_locked(force).await?;
         self.start_locked(config).await
     }
     pub async fn stop(&self) -> Result<()> {
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         if let Some(value) = self.inspect().await? {
             let endpoint = self.endpoint(&value)?;
             if endpoint.running {
@@ -818,6 +953,75 @@ impl LocalContainer {
         }
         let _ = fs::remove_file(self.dir.join("endpoint.json"));
         Ok(())
+    }
+    /// Sessions that may be using this host, described for an error message.
+    /// Stopping the machine kills them, so a non-forced stop refuses when any
+    /// are listed. A session matches when its target is the internal alias,
+    /// an alias exported for this host, or resolves (`ssh -G`, with the
+    /// session's or its connection's OpenSSH config) to the host's published
+    /// loopback SSH port. An owner that did not answer is listed unless its
+    /// connection profile, found under `config_root`, clearly targets
+    /// something else: its target cannot otherwise be ruled out.
+    pub async fn sessions_using(
+        &self,
+        endpoint: &Endpoint,
+        listing: &crate::session_registry::Listing,
+        config_root: &Path,
+    ) -> Vec<String> {
+        let internal = format!("enclo-{}", endpoint.container_id);
+        let mut aliases = self.exported_aliases();
+        aliases.push(format!("enclo-{}", self.name).to_ascii_lowercase());
+        let is_alias = |target: &str| {
+            let host = target.rsplit('@').next().unwrap_or(target);
+            target == internal || aliases.iter().any(|a| a.eq_ignore_ascii_case(host))
+        };
+        let profile = |connection: &str| {
+            crate::connection::ConnectionProfile::load(
+                &config_root
+                    .join("connections")
+                    .join(format!("{connection}.toml")),
+            )
+            .ok()
+        };
+        let mut found = Vec::new();
+        for entry in &listing.sessions {
+            let session = &entry.session;
+            let uses = is_alias(&session.target) || {
+                let config = session
+                    .ssh_config
+                    .clone()
+                    .or_else(|| profile(&entry.connection).and_then(|p| p.target.config));
+                resolves_to_port(&session.target, config.as_deref(), endpoint.port).await
+            };
+            if uses {
+                found.push(format!(
+                    "{}/{} (target {})",
+                    entry.connection, session.id, session.target
+                ));
+            }
+        }
+        for entry in &listing.unreadable {
+            let uses = match profile(&entry.connection) {
+                None => true,
+                Some(p) => {
+                    p.target.host.as_deref() == Some(self.name.as_str())
+                        || (p.target.host.is_none()
+                            && (is_alias(&p.target.ssh)
+                                || resolves_to_port(
+                                    &p.target.ssh,
+                                    p.target.config.as_deref(),
+                                    endpoint.port,
+                                )
+                                .await))
+                }
+            };
+            if uses {
+                found.push(format!(
+                    "{entry} (owner did not answer; it may use this host)"
+                ));
+            }
+        }
+        found
     }
     pub async fn list(config_root: &Path) -> Result<serde_json::Value> {
         let root = config_root.canonicalize()?;
@@ -855,6 +1059,75 @@ async fn output(cmd: &mut Command) -> Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+/// Whether OpenSSH resolves `target` to this machine's loopback `port`.
+async fn resolves_to_port(target: &str, config: Option<&Path>, port: Option<u16>) -> bool {
+    let Some(port) = port else { return false };
+    if target.is_empty() || target.starts_with('-') {
+        return false;
+    }
+    let mut cmd = Command::new("ssh");
+    if let Some(config) = config {
+        cmd.arg("-F").arg(config);
+    }
+    cmd.arg("-G").arg("--").arg(target);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+        return false;
+    };
+    if !result.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&result.stdout);
+    let value = |key: &str| {
+        text.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key).then(|| value.trim().to_owned())
+        })
+    };
+    matches!(
+        value("hostname").as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1")
+    ) && value("port").and_then(|p| p.parse().ok()) == Some(port)
+}
+/// Pull the image when it is not present locally. `podman run` would pull it
+/// implicitly, but under the normal command timeout and without progress, so
+/// a large first pull looked like a hang and then failed.
+async fn ensure_image(image: &str) -> Result<()> {
+    let exists = tokio::time::timeout(
+        Duration::from_secs(120),
+        podman()
+            .args(["image", "exists", image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .context("checking for the container image timed out")??;
+    match exists.code() {
+        Some(0) => return Ok(()),
+        Some(1) => (),
+        _ => bail!("Podman could not check whether image {image} exists ({exists})"),
+    }
+    eprintln!("Pulling image {image}...");
+    // No timeout: images can be large. Progress goes to stderr, and so does
+    // the image ID Podman prints, so stdout stays machine-readable.
+    let progress = std::io::stderr().as_fd().try_clone_to_owned()?;
+    let status = podman()
+        .args(["pull", image])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(progress))
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    ensure!(
+        status.success(),
+        "could not pull image {image} ({status}); check the name and registry access, or build it locally"
+    );
+    Ok(())
 }
 fn ssh_path(path: &Path) -> Result<String> {
     let value = path.to_str().context("SSH paths must be UTF-8")?;
@@ -897,39 +1170,93 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn path_conf(passwd_line: &str) -> String {
+    /// Run the PATH script with a fake getent and an sshd that accepts SetEnv
+    /// only when `setenv` is true. Returns the runtime config and whether the
+    /// skip marker was left.
+    fn runtime_config(passwd_line: &str, setenv: bool) -> (String, bool) {
         let dir = tempfile::tempdir().unwrap();
-        let getent = dir.path().join("getent");
-        fs::write(
-            &getent,
+        let script = |name: &str, body: String| {
+            let path = dir.path().join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        script(
+            "getent",
             format!("#!/bin/sh\n[ \"$1 $2\" = 'passwd tim' ] && printf '%s\\n' '{passwd_line}'\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&getent, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = dir.path().join("path.conf");
+        );
+        let sshd =
+            script(
+                "sshd",
+                format!(
+                "#!/bin/sh\n[ \"$1 $2\" = '-t -f' ] || exit 2\n{}\ngrep -q '^Port 22$' \"$3\"\n",
+                if setenv { "" } else { "! grep -q '^SetEnv' \"$3\" || exit 1" }
+            ),
+            );
+        let base = dir.path().join("base");
+        fs::write(&base, sshd_config("tim")).unwrap();
+        let output = dir.path().join("runtime");
+        let skipped = dir.path().join("skipped");
+        fs::write(&skipped, "").unwrap();
         let status = std::process::Command::new("/bin/sh")
-            .arg("-euc")
-            .arg(sshd_path_script("tim", output.to_str().unwrap()))
+            .arg("-c")
+            .arg(sshd_path_script(
+                "tim",
+                base.to_str().unwrap(),
+                output.to_str().unwrap(),
+                skipped.to_str().unwrap(),
+                sshd.to_str().unwrap(),
+            ))
             .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
             .status()
             .unwrap();
         assert!(status.success());
-        fs::read_to_string(output).unwrap()
+        let config = fs::read_to_string(output).unwrap();
+        let config = config
+            .strip_prefix(&sshd_config("tim"))
+            .expect("runtime config starts with the base config")
+            .to_owned();
+        (config, skipped.exists())
     }
 
     #[test]
     fn sshd_sessions_put_the_users_local_bin_first_on_path() {
-        assert!(sshd_config("tim").ends_with("Include /run/enclo-sshd-path.conf\n"));
+        assert!(!sshd_config("tim").contains("Include"));
         assert_eq!(
-            path_conf("tim:x:501:1000::/home/tim:/usr/bin/zsh"),
-            "SetEnv \"PATH=/home/tim/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n"
+            runtime_config("tim:x:501:1000::/home/tim:/usr/bin/zsh", true),
+            (
+                "SetEnv \"PATH=/home/tim/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n".into(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn sshd_without_setenv_support_keeps_the_base_config_and_marks_it() {
+        assert_eq!(
+            runtime_config("tim:x:501:1000::/home/tim:/usr/bin/zsh", false),
+            (String::new(), true)
         );
     }
 
     #[test]
     fn sshd_path_is_left_default_for_unknown_or_unusual_homes() {
-        assert_eq!(path_conf(""), "");
-        assert_eq!(path_conf("tim:x:501:1000::/home/a \"b:/bin/sh"), "");
-        assert_eq!(path_conf("tim:x:501:1000::relative:/bin/sh"), "");
+        for line in [
+            "",
+            "tim:x:501:1000::/home/a \"b:/bin/sh",
+            "tim:x:501:1000::relative:/bin/sh",
+        ] {
+            assert_eq!(runtime_config(line, true), (String::new(), false));
+        }
+    }
+
+    #[test]
+    fn sshd_runs_with_the_runtime_config_in_both_modes() {
+        let unit = sshd_unit();
+        assert!(unit.contains("ExecStartPre=/bin/sh /run/enclo-ssh/sshd-path.sh\n"));
+        assert!(unit.contains("ExecStart=/usr/sbin/sshd -D -e -f /run/enclo-sshd_config\n"));
+        let boot = Systemd::default().bootstrap();
+        assert!(boot.contains("sh /run/enclo-ssh/sshd-path.sh\n"));
+        assert!(boot.ends_with("exec /usr/sbin/sshd -D -e -f /run/enclo-sshd_config\n"));
     }
 }
