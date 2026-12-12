@@ -109,7 +109,10 @@ pub fn prepare(dir: &Path) -> Result<()> {
     // Explicit roots keep requiring an existing parent.
     if cfg!(target_os = "macos") && base == default_base() {
         if let Some(parent) = base.parent() {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
     }
     for path in [base, connections, dir] {

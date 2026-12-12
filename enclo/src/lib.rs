@@ -14,9 +14,9 @@ pub mod local_container;
 
 pub mod state;
 
+pub mod desktop;
 #[cfg(target_os = "linux")]
 pub mod wayland_security;
-pub mod desktop;
 
 pub mod volume_mapping;
 

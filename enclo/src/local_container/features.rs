@@ -211,7 +211,12 @@ impl LocalContainer {
         }
         Ok(())
     }
-    pub(super) async fn setup_nested(&self, config: &Config, engine_uid: u32, id: &str) -> Result<()> {
+    pub(super) async fn setup_nested(
+        &self,
+        config: &Config,
+        engine_uid: u32,
+        id: &str,
+    ) -> Result<()> {
         if !config.nested_podman.enabled {
             return Ok(());
         }

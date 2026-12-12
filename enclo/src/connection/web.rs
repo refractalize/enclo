@@ -296,10 +296,16 @@ async fn recover_journals(runtime: &Runtime, profile: &ConnectionProfile) -> Res
         Ok(bytes) => match serde_json::from_slice::<Generation>(&bytes) {
             Ok(old) => {
                 if let Err(error) = retire_master(runtime, profile, &old).await {
-                    tracing::warn!(error = format!("{error:#}"), "could not retire previous web SSH master");
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "could not retire previous web SSH master"
+                    );
                 }
                 if let Err(error) = remove_upstreams(runtime, &old.config, &owner) {
-                    tracing::warn!(error = format!("{error:#}"), "could not remove previous web sockets");
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "could not remove previous web sockets"
+                    );
                 }
                 if withdraw(&old.config, &owner).await {
                     fs::remove_file(&journal)?;
@@ -361,7 +367,11 @@ async fn withdraw(config: &Config, owner: &str) -> bool {
 }
 /// Exits the previous generation's master if it is still the one recorded.
 /// Any other live master is retired by the services' orphan cleanup.
-async fn retire_master(runtime: &Runtime, profile: &ConnectionProfile, old: &Generation) -> Result<()> {
+async fn retire_master(
+    runtime: &Runtime,
+    profile: &ConnectionProfile,
+    old: &Generation,
+) -> Result<()> {
     use std::os::unix::fs::FileTypeExt;
     let Ok(meta) = fs::symlink_metadata(runtime.socket()) else {
         return Ok(());

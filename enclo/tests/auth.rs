@@ -213,11 +213,12 @@ fn success_without_a_file_cache_is_reported_as_a_failure() {
     f.assert_host_unchanged();
 }
 
-
 #[test]
 fn login_can_acquire_codex_native_auth_lock_while_enclo_serializes_profile() {
     let f = Fixture::new();
-    fs::write(f.0.join("bin/codex"), r#"#!/usr/bin/python3
+    fs::write(
+        f.0.join("bin/codex"),
+        r#"#!/usr/bin/python3
 import fcntl, os
 from pathlib import Path
 home = Path(os.environ['CODEX_HOME'])
@@ -231,8 +232,14 @@ with open(home / 'auth.lock', 'a') as native_lock:
         else:
             raise AssertionError('Enclo profile lock must remain held during login')
     (home / 'auth.json').write_text('{}')
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let out = f.run();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     f.assert_host_unchanged();
 }

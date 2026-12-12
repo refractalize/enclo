@@ -962,19 +962,34 @@ impl LocalContainer {
     /// loopback SSH port. An owner that did not answer is listed unless its
     /// connection profile, found under `config_root`, clearly targets
     /// something else: its target cannot otherwise be ruled out.
+    /// Whether an SSH target names this host: its internal alias, an exported
+    /// alias, or anything OpenSSH resolves to its published loopback port.
+    fn is_alias(&self, endpoint: &Endpoint, target: &str) -> bool {
+        let internal = format!("enclo-{}", endpoint.container_id);
+        let default = format!("enclo-{}", self.name);
+        let host = target.rsplit('@').next().unwrap_or(target);
+        target == internal
+            || host.eq_ignore_ascii_case(&default)
+            || self
+                .exported_aliases()
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(host))
+    }
+    pub async fn uses_target(
+        &self,
+        endpoint: &Endpoint,
+        target: &str,
+        config: Option<&Path>,
+    ) -> bool {
+        self.is_alias(endpoint, target) || resolves_to_port(target, config, endpoint.port).await
+    }
     pub async fn sessions_using(
         &self,
         endpoint: &Endpoint,
         listing: &crate::session_registry::Listing,
         config_root: &Path,
     ) -> Vec<String> {
-        let internal = format!("enclo-{}", endpoint.container_id);
-        let mut aliases = self.exported_aliases();
-        aliases.push(format!("enclo-{}", self.name).to_ascii_lowercase());
-        let is_alias = |target: &str| {
-            let host = target.rsplit('@').next().unwrap_or(target);
-            target == internal || aliases.iter().any(|a| a.eq_ignore_ascii_case(host))
-        };
+        let is_alias = |target: &str| self.is_alias(endpoint, target);
         let profile = |connection: &str| {
             crate::connection::ConnectionProfile::load(
                 &config_root

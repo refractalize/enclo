@@ -407,13 +407,17 @@ async fn main() -> Result<()> {
                         operation != "recreate" || force || !endpoint.running,
                         "container is running; stop it first or use --force"
                     );
-                    Some(
-                        enclo::connection::service_restart::RunningServices::for_container(
-                            &endpoint.container_id,
-                            runtime_dir.as_deref(),
-                        )
-                        .await?,
-                    )
+                    use enclo::connection::service_restart::RunningServices;
+                    let mut chosen = Vec::new();
+                    for candidate in RunningServices::candidates(runtime_dir.as_deref()).await? {
+                        if machine
+                            .uses_target(&endpoint, &candidate.target, candidate.config.as_deref())
+                            .await
+                        {
+                            chosen.push(candidate);
+                        }
+                    }
+                    Some(RunningServices::for_candidates(chosen, runtime_dir.as_deref()).await?)
                 } else {
                     None
                 }
@@ -444,6 +448,7 @@ async fn main() -> Result<()> {
             // services (which would start the host again) is left to the user.
             let restored = match &services {
                 None => Some(Ok(())),
+                Some(services) if services.is_empty() => Some(Ok(())),
                 Some(services) => {
                     let running = match &result {
                         Ok(endpoint) => endpoint.as_ref().is_some_and(|e| e.running),
@@ -489,7 +494,7 @@ async fn main() -> Result<()> {
                     "host {operation} failed: {error:#}\nrestoring its connection services also failed: {restore:#}"
                 )),
                 (Err(error), None) => Err(anyhow::anyhow!(
-                    "host {operation} failed: {error:#}\nConnection services stopped for this operation, if any, were not restarted because the host is not running; start them with enclo connections start NAME once it is"
+                    "host {operation} failed: {error:#}\nThe connection services stopped for this operation were not restarted because the host is not running; start them with enclo connections start NAME once it is"
                 )),
             }
         }

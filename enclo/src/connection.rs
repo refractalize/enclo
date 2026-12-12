@@ -620,7 +620,10 @@ impl SshServices {
     /// OOM killer); retire them instead of failing every later start.
     async fn retire_orphans(&self) -> Result<()> {
         if let Err(error) = host_services::retire_orphan(&self.runtime.dir).await {
-            tracing::warn!(error = format!("{error:#}"), "could not retire orphaned host secrets service");
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not retire orphaned host secrets service"
+            );
         }
         if self.runtime.transport_check(&self.profile).await.is_err() {
             return Ok(());
@@ -845,7 +848,9 @@ pub async fn shell(
     let mut env = environment(profile.clone(), path, root, false, workdir, args)?;
     let registry = crate::session_registry::Registry::resolve(path, root)?;
     let id = env.open_session().await?;
-    let registration = match registry.register(profile.target.ssh) {
+    let registration = match registry
+        .register_with_config(profile.target.ssh.clone(), profile.target.config.clone())
+    {
         Ok(registration) => registration,
         Err(error) => {
             env.close_session(id).await?;
@@ -918,10 +923,15 @@ mod tests {
             let p = profile(&format!("{secrets}[services.shims]\nprograms={programs}")).unwrap();
             assert!(p.validate().is_err(), "{programs}");
         }
-        assert!(profile("[services.shims]\nprograms=['gh']").unwrap().validate().is_err());
+        assert!(profile("[services.shims]\nprograms=['gh']")
+            .unwrap()
+            .validate()
+            .is_err());
         assert!(profile("[services.shims]\nprogram=['gh']").is_err());
         // The resolved client is never read from the profile.
-        assert!(toml::from_str::<ConnectionProfile>(&format!("{base}[services]\nclient='c'")).is_err());
+        assert!(
+            toml::from_str::<ConnectionProfile>(&format!("{base}[services]\nclient='c'")).is_err()
+        );
     }
     #[test]
     fn client_binary_overrides_the_installed_client_in_either_location() {
@@ -958,7 +968,9 @@ mod tests {
             p
         };
         profile("").validate().unwrap();
-        profile("host_ports=['8000-8999', 3000]").validate().unwrap();
+        profile("host_ports=['8000-8999', 3000]")
+            .validate()
+            .unwrap();
         assert!(profile("host_ports=['22']").validate().is_err());
         assert!(toml::from_str::<ConnectionProfile>(&format!(
             "{base}[services.tunnel]\nenabled=true\nhost_ports=['x']"
@@ -971,7 +983,10 @@ mod tests {
         let error = with_cleanup(original, Err(anyhow::anyhow!("rm failed")));
         assert_eq!(error.root_cause().to_string(), "transport failed");
         let text = format!("{error:#}");
-        assert!(text.contains("rm failed") && text.ends_with("transport failed"), "{text}");
+        assert!(
+            text.contains("rm failed") && text.ends_with("transport failed"),
+            "{text}"
+        );
         assert_eq!(
             with_cleanup(anyhow::anyhow!("only"), Ok(())).to_string(),
             "only"

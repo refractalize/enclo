@@ -148,7 +148,8 @@ impl LocalContainer {
             "container configuration changed; recreate before initializing it"
         );
         let volumes = self.plan_instance_volumes(&config, Some(&value)).await?;
-        self.initialize_instance_volumes(&config, &volumes, &value).await?;
+        self.initialize_instance_volumes(&config, &volumes, &value)
+            .await?;
         self.initialize_container(&config, &value, rerun).await?;
         self.endpoint(&value)
     }

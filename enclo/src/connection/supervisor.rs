@@ -287,8 +287,8 @@ async fn run_inner(
             error: None,
         };
         if let Err(error) = stream.write_all(&serde_json::to_vec(&reply)?).await {
-            let error =
-                anyhow::Error::from(error).context("services launcher disconnected before readiness");
+            let error = anyhow::Error::from(error)
+                .context("services launcher disconnected before readiness");
             return Err(with_cleanup(error, services.stop().await));
         }
     }
