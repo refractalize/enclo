@@ -100,7 +100,7 @@ fn remove(home: &std::path::Path, name: &str, generation: &std::path::Path) {
 }
 
 #[test]
-fn skills_follow_configuration_and_shared_generation_ownership() {
+fn skills_follow_the_active_connections_configuration() {
     let home = tempfile::tempdir().unwrap();
     let a = generation();
     let b = generation();
@@ -121,28 +121,25 @@ fn skills_follow_configuration_and_shared_generation_ownership() {
     assert!(!fs::read_to_string(&agents)
         .unwrap()
         .contains("fixture-work"));
-    assert!(
-        install_skills(home.path(), "other", b.path(), &[".agents/skills"])
-            .status
-            .success()
-    );
     // Reinstall is idempotent; removing a destination reconciles just that path.
     assert!(
         install_skills(home.path(), "work", a.path(), &[".agents/skills"])
             .status
             .success()
     );
-    assert!(!claude.exists());
-    remove(home.path(), "work", b.path());
-    assert!(agents.exists());
-    remove(home.path(), "work", a.path());
+    assert!(agents.exists() && !claude.exists());
+    // A replacing connection's configuration is the only one that counts.
     assert!(
-        agents.exists(),
-        "another connection still needs the shared skill"
+        install_skills(home.path(), "other", b.path(), &[".claude/skills"])
+            .status
+            .success()
     );
-    // Removing the skill configuration from the final owner removes the file.
+    assert!(!agents.exists() && claude.exists());
+    // The replaced connection cannot withdraw them.
+    remove(home.path(), "work", a.path());
+    assert!(claude.exists());
     assert!(install(home.path(), "other", b.path()).status.success());
-    assert!(!agents.exists());
+    assert!(!claude.exists());
     assert!(
         install_skills(home.path(), "other", b.path(), &[".claude/skills"])
             .status
@@ -201,7 +198,7 @@ fn skills_preserve_unmanaged_edited_and_symlinked_files() {
 }
 
 #[test]
-fn removing_one_connection_does_not_rewrite_another_connections_edited_skill() {
+fn withdrawing_skills_preserves_an_edited_skill() {
     let home = tempfile::tempdir().unwrap();
     let a = generation();
     let b = generation();
@@ -250,80 +247,78 @@ fn skills_restore_missing_files_and_upgrade_owned_content() {
     remove(home.path(), "work", a.path());
 }
 #[test]
-fn installed_client_discovers_selects_refreshes_and_withdraws_settings() {
+fn installed_client_discovers_replaces_and_withdraws_settings() {
     let home = tempfile::tempdir().unwrap();
-    let a = tempfile::Builder::new()
-        .prefix("enclo-svc.")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .unwrap();
-    let b = tempfile::Builder::new()
-        .prefix("enclo-svc.")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .unwrap();
-    assert!(install(home.path(), "work", a.path()).status.success());
-    let binary = home.path().join(".local/bin/enclo");
-    assert!(binary.exists());
-    let active = home
-        .path()
-        .join(".local/state/enclo/connections/work/active.json");
-    assert_eq!(
-        fs::metadata(&active).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let result = command(home.path())
-        .args(["proxy", "--env"])
-        .output()
-        .unwrap();
+    let (a, b) = (generation(), generation());
+    // Settings left by a version that allowed several connections per target.
+    let legacy = home.path().join(".local/state/enclo/connections/old");
+    fs::create_dir_all(&legacy).unwrap();
+    for dir in [
+        legacy.parent().unwrap(),
+        legacy.parent().unwrap().parent().unwrap(),
+        &legacy,
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(legacy.join("active.json"), "{}").unwrap();
+    fs::set_permissions(
+        legacy.join("active.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let result = install(home.path(), "work", a.path());
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(String::from_utf8_lossy(&result.stdout).contains("fixture-work"));
+    assert!(!legacy.parent().unwrap().exists());
+    let binary = home.path().join(".local/bin/enclo");
+    assert!(binary.exists());
+    let active = home.path().join(".local/state/enclo/active.json");
+    assert_eq!(
+        fs::metadata(&active).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let env = |args: &[&str], extra: &[(&str, &str)]| {
+        let mut cmd = command(home.path());
+        cmd.args(args)
+            .args(["proxy", "--env"])
+            .envs(extra.iter().copied());
+        let result = cmd.output().unwrap();
+        if result.status.success() {
+            String::from_utf8_lossy(&result.stdout).into_owned()
+        } else {
+            String::from_utf8_lossy(&result.stderr).into_owned()
+        }
+    };
+    assert!(env(&[], &[]).contains("fixture-work"));
+    // A replacing connection's settings take over.
     assert!(install(home.path(), "other", b.path()).status.success());
-    let ambiguous = command(home.path())
-        .args(["proxy", "--env"])
-        .output()
-        .unwrap();
-    assert!(!ambiguous.status.success());
-    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("multiple active"));
-    let selected = command(home.path())
-        .args(["--connection", "work", "proxy", "--env"])
-        .output()
-        .unwrap();
-    assert!(selected.status.success());
-    assert!(String::from_utf8_lossy(&selected.stdout).contains("fixture-work"));
-    // An old owner cannot withdraw another generation's settings.
-    assert!(command(home.path())
-        .args(["service-remove", "work"])
-        .arg(b.path())
-        .status()
-        .unwrap()
-        .success());
+    assert!(env(&[], &[]).contains("fixture-other"));
+    // Old selectors, and services inherited by an older shell, are ignored.
+    assert!(env(&["--connection", "work"], &[]).contains("fixture-other"));
+    assert!(env(
+        &[],
+        &[
+            ("ENCLO_CONNECTION", "work"),
+            ("ENCLO_PROXY", "http://fixture-work@127.0.0.1:18080")
+        ]
+    )
+    .contains("fixture-other"));
+    // The replaced connection cannot withdraw them, by any generation.
+    for generation in [a.path(), b.path()] {
+        remove(home.path(), "work", generation);
+        assert!(active.exists());
+    }
+    remove(home.path(), "other", a.path());
     assert!(active.exists());
-    assert!(command(home.path())
-        .args(["service-remove", "work"])
-        .arg(a.path())
-        .status()
-        .unwrap()
-        .success());
+    remove(home.path(), "other", b.path());
     assert!(!active.exists());
     assert!(binary.exists());
-    assert!(command(home.path())
-        .args(["service-remove", "other"])
-        .arg(b.path())
-        .status()
-        .unwrap()
-        .success());
-    let stopped = command(home.path())
-        .args(["proxy", "--env"])
-        .output()
-        .unwrap();
-    assert!(!stopped.status.success());
-    assert!(String::from_utf8_lossy(&stopped.stderr).contains("no active enclo services"));
+    assert!(env(&[], &[]).contains("no active enclo services"));
 }
+
 #[test]
 fn installer_preserves_unmanaged_client_and_rejects_unsafe_settings() {
     let home = tempfile::tempdir().unwrap();
@@ -478,7 +473,7 @@ fn installer_preserves_a_users_own_gh() {
 }
 
 #[test]
-fn shim_links_follow_the_programs_active_connections_list() {
+fn shim_links_follow_the_programs_the_active_connection_lists() {
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join(".local/bin");
     let link = |name: &str| fs::read_link(bin.join(name)).ok();
@@ -493,6 +488,8 @@ fn shim_links_follow_the_programs_active_connections_list() {
             .status
             .success()
     );
+    assert_eq!((link("gh"), link("npm")), (enclo.clone(), enclo.clone()));
+    // A replacing connection's list is the only one that counts.
     assert!(
         install_with(home.path(), "other", b.path(), &[], &["npm", "uv"])
             .status
@@ -500,15 +497,14 @@ fn shim_links_follow_the_programs_active_connections_list() {
     );
     assert_eq!(
         (link("gh"), link("npm"), link("uv")),
-        (enclo.clone(), enclo.clone(), enclo.clone())
+        (None, enclo.clone(), enclo.clone())
     );
-    // Republishing without gh withdraws only gh; other still wants npm.
-    assert!(install_with(home.path(), "work", a.path(), &[], &[])
+    assert!(install_with(home.path(), "other", b.path(), &[], &["uv"])
         .status
         .success());
-    assert_eq!((link("gh"), link("npm")), (None, enclo.clone()));
+    assert_eq!((link("npm"), link("uv")), (None, enclo.clone()));
     remove(home.path(), "other", b.path());
-    assert_eq!((link("npm"), link("uv")), (None, None));
+    assert_eq!(link("uv"), None);
     assert!(bin.join("enclo").is_file());
     let direct = Command::new(home.path().join(".local/libexec/enclo/enclo-proxy-shim"))
         .arg("--help")
@@ -618,7 +614,7 @@ fn run_shim(
 }
 
 #[test]
-fn shim_uses_the_one_active_connection_that_lists_the_program() {
+fn shim_uses_the_active_connection_over_an_inherited_one() {
     let home = tempfile::tempdir().unwrap();
     let (a, b) = (generation(), generation());
     let ca = b.path().join("ca-bundle.pem");
@@ -627,6 +623,15 @@ fn shim_uses_the_one_active_connection_that_lists_the_program() {
             .status
             .success()
     );
+    let real = tempfile::tempdir().unwrap();
+    for name in ["gh", "npm", "uv"] {
+        proxy_printer(real.path(), name);
+    }
+    let user = [("SSL_CERT_FILE", "/user/ca.pem")];
+    let (out, err) = run_shim(home.path(), real.path(), "gh", &user);
+    // work publishes no CA bundle, so the user's is withdrawn for its proxy.
+    assert_eq!(out, "proxy=http://fixture-work@127.0.0.1:18080\nca=\n");
+    assert_eq!(err, "");
     let other = serde_json::json!({
         "generation": b.path(),
         "env": {
@@ -641,90 +646,64 @@ fn shim_uses_the_one_active_connection_that_lists_the_program() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let real = tempfile::tempdir().unwrap();
-    for name in ["gh", "npm", "uv"] {
-        proxy_printer(real.path(), name);
+    // A shell opened by the replaced connection still carries its services
+    // and selection; the shim switches to the active connection silently.
+    let inherited = [
+        ("SSL_CERT_FILE", "/user/ca.pem"),
+        ("ENCLO_CONNECTION", "work"),
+        ("ENCLO_PROXY", "http://fixture-work@127.0.0.1:18080"),
+    ];
+    let expected = format!(
+        "proxy=http://fixture-other@127.0.0.1:18081\nca={}\n",
+        ca.display()
+    );
+    for program in ["npm", "uv"] {
+        let (out, err) = run_shim(home.path(), real.path(), program, &inherited);
+        assert_eq!(out, expected);
+        assert_eq!(err, "");
     }
-    let user = [("SSL_CERT_FILE", "/user/ca.pem")];
-    let (out, err) = run_shim(home.path(), real.path(), "gh", &user);
-    // work publishes no CA bundle, so the user's is withdrawn for its proxy.
-    assert_eq!(out, "proxy=http://fixture-work@127.0.0.1:18080\nca=\n");
-    assert_eq!(err, "");
-    let (out, err) = run_shim(home.path(), real.path(), "npm", &user);
+    // The active connection doesn't list gh (its link is gone).
+    assert!(fs::read_link(home.path().join(".local/bin/gh")).is_err());
+    // Once the active generation is gone, a session's own services are used.
+    fs::remove_dir(b.path()).unwrap();
+    let (out, err) = run_shim(home.path(), real.path(), "uv", &inherited);
     assert_eq!(
         out,
-        format!(
-            "proxy=http://fixture-other@127.0.0.1:18081\nca={}\n",
-            ca.display()
-        )
+        "proxy=http://fixture-work@127.0.0.1:18080\nca=/user/ca.pem\n"
     );
     assert_eq!(err, "");
-    // Two connections list uv: ambiguous, so it runs unchanged with a warning.
     let (out, err) = run_shim(home.path(), real.path(), "uv", &user);
     assert_eq!(out, "proxy=\nca=/user/ca.pem\n");
-    assert!(err.contains("multiple active connections shim uv"), "{err}");
-    // An explicit selection resolves it.
-    let (out, err) = run_shim(
-        home.path(),
-        real.path(),
-        "uv",
-        &[("ENCLO_CONNECTION", "other")],
-    );
-    assert!(out.starts_with("proxy=http://fixture-other@"), "{out}");
-    assert_eq!(err, "");
-    // A stale connection no longer counts.
-    fs::remove_dir(a.path()).unwrap();
-    let (out, _) = run_shim(home.path(), real.path(), "uv", &[]);
-    assert!(out.starts_with("proxy=http://fixture-other@"), "{out}");
+    assert!(err.contains("no active enclo services"), "{err}");
 }
 
 #[test]
-fn installing_skips_another_connections_unreadable_settings() {
+fn installing_refuses_unsafe_published_settings() {
     let home = tempfile::tempdir().unwrap();
     let (a, b) = (generation(), generation());
     assert!(install_with(home.path(), "other", b.path(), &[], &["npm"])
         .status
         .success());
-    let connections = home.path().join(".local/state/enclo/connections");
-    let broken = connections.join("other/active.json");
-    fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
-    let result = install_with(home.path(), "work", a.path(), &[".agents/skills"], &["gh"]);
+    let active = home.path().join(".local/state/enclo/active.json");
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o644)).unwrap();
+    let result = install_with(home.path(), "work", a.path(), &[], &["gh"]);
+    assert!(!result.status.success());
     assert!(
-        result.status.success(),
+        String::from_utf8_lossy(&result.stderr).contains("must be a private file"),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        stderr.contains("ignoring unreadable services for connection other"),
-        "{stderr}"
-    );
-    let bin = home.path().join(".local/bin");
-    assert!(fs::read_link(bin.join("gh")).is_ok());
-    // other's programs are unknown while its settings are unreadable, so its
-    // links are kept.
-    assert!(fs::read_link(bin.join("npm")).is_ok());
-    remove(home.path(), "work", a.path());
-    assert!(fs::read_link(bin.join("npm")).is_ok());
-    // The connection being installed must still be readable itself.
-    assert!(!install(home.path(), "other", b.path()).status.success());
+    assert!(fs::read_link(home.path().join(".local/bin/gh")).is_err());
 }
 
-/// The client's verdict on a generation: auto-selected and explicitly selected.
-fn selection(home: &std::path::Path) -> (String, String) {
-    let auto = command(home).args(["proxy", "--env"]).output().unwrap();
-    let explicit = command(home)
-        .args(["--connection", "work", "proxy", "--env"])
-        .output()
-        .unwrap();
-    let text = |o: &std::process::Output| {
-        if o.status.success() {
-            String::from_utf8_lossy(&o.stdout).into_owned()
-        } else {
-            String::from_utf8_lossy(&o.stderr).into_owned()
-        }
-    };
-    (text(&auto), text(&explicit))
+/// The client's verdict on a generation.
+fn selection(home: &std::path::Path) -> String {
+    let o = command(home).args(["proxy", "--env"]).output().unwrap();
+    if o.status.success() {
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    }
 }
 
 #[test]
@@ -733,24 +712,11 @@ fn generations_must_be_private_real_directories_owned_by_the_user() {
     let generation = generation();
     let path = generation.path();
     assert!(install(home.path(), "work", path).status.success());
-    let trusted = |home: &std::path::Path| {
-        let (auto, explicit) = selection(home);
-        assert_eq!(
-            auto.contains("fixture-work"),
-            explicit.contains("fixture-work")
-        );
-        auto.contains("fixture-work")
-    };
+    let trusted = |home: &std::path::Path| selection(home).contains("fixture-work");
     assert!(trusted(home.path()));
-    let (auto, explicit) = {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        selection(home.path())
-    };
-    assert!(auto.contains("no active enclo services"), "{auto}");
-    assert!(
-        explicit.contains("services for work are unavailable"),
-        "{explicit}"
-    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let verdict = selection(home.path());
+    assert!(verdict.contains("no active enclo services"), "{verdict}");
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(trusted(home.path()));
 
@@ -762,25 +728,16 @@ fn generations_must_be_private_real_directories_owned_by_the_user() {
     fs::set_permissions(&example, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&commands, fs::Permissions::from_mode(0o750)).unwrap();
     assert!(!trusted(home.path()));
-    let run = command(home.path())
-        .args(["--connection", "work", "example"])
-        .output()
-        .unwrap();
+    let run = command(home.path()).arg("example").output().unwrap();
     assert!(!run.status.success());
     assert!(!String::from_utf8_lossy(&run.stdout).contains("ran"));
     fs::set_permissions(&commands, fs::Permissions::from_mode(0o700)).unwrap();
-    let run = command(home.path())
-        .args(["--connection", "work", "example"])
-        .output()
-        .unwrap();
+    let run = command(home.path()).arg("example").output().unwrap();
     assert_eq!(run.stdout, b"ran\n");
     // A symlinked component is not run.
     fs::rename(&example, path.join("example")).unwrap();
     std::os::unix::fs::symlink(path.join("example"), &example).unwrap();
-    let run = command(home.path())
-        .args(["--connection", "work", "example"])
-        .output()
-        .unwrap();
+    let run = command(home.path()).arg("example").output().unwrap();
     assert!(String::from_utf8_lossy(&run.stderr).contains("does not provide example"));
     fs::remove_file(&example).unwrap();
     // A symlinked commands directory is rejected.
@@ -799,10 +756,9 @@ fn generations_must_be_private_real_directories_owned_by_the_user() {
     std::os::unix::fs::symlink(path, &link).unwrap();
     let other = tempfile::tempdir().unwrap();
     assert!(install(other.path(), "work", &link).status.success());
-    let (auto, explicit) = selection(other.path());
+    let verdict = selection(other.path());
     fs::remove_file(&link).unwrap();
-    assert!(auto.contains("no active enclo services"), "{auto}");
-    assert!(explicit.contains("unavailable"), "{explicit}");
+    assert!(verdict.contains("no active enclo services"), "{verdict}");
 
     // A generation owned by someone else. Only root can create one here.
     if euid() == 0 {

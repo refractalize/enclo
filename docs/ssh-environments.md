@@ -450,10 +450,14 @@ Sessions source that generation's private environment file. It supplies:
 - A session-local CA bundle, preserving normal OS roots and adding the proxy CA,
   through `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
   `AWS_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS`.
-- `$HOME/.local/bin` on PATH and `ENCLO_CONNECTION` when the client is uploaded.
+- `$HOME/.local/bin` on PATH when the client is uploaded.
 
 With a target client, service startup installs it at `~/.local/bin/enclo` for both containers and remote machines. Private
-settings are published at `~/.local/state/enclo/connections/NAME/active.json`.
+settings are published at `~/.local/state/enclo/active.json`. Only the connection
+that holds the target publishes them, and the client and shims prefer them to
+services inherited through a shell's environment, so shells opened by a replaced
+connection switch to the new one. Installing removes the per-connection
+`~/.local/state/enclo/connections/` settings left by older versions.
 Ordinary SSH sessions can invoke `~/.local/bin/enclo get SECRET` directly; no
 shell startup files are modified. Local SSH containers start sshd with
 `~/.local/bin` first on PATH for every session, including non-interactive SSH
@@ -479,28 +483,20 @@ them: the shim itself never changes its environment. `NO_PROXY`/`no_proxy` keep
 your own entries (both are combined) and always include `localhost`,
 `127.0.0.1` and `::1`.
 
-With `ENCLO_CONNECTION` set, that connection is used. Otherwise the shim uses
-the one active connection that lists the program, so several connections can
-shim different programs. Links follow the programs that published connections
-list: reload without a program, or stop the last connection listing it, and its
-link is removed. Only links to the shim are managed; a program you installed in
-`~/.local/bin` under the same name is never replaced. A program no active
-connection lists runs unchanged, with exactly the environment it was given.
-When no connection's services are available, or several active connections list
-the program, it also runs unchanged, with a warning.
-
-A connection whose published settings cannot be read (wrong owner or mode) does
-not block installing or removing another connection's services: it is skipped
-with a warning, and shim links and skills are left in place while it is.
+Links follow the programs the active connection lists: reload without a
+program, replace the connection with one that doesn't list it, or stop the
+connection, and its link is removed. Only links to the shim are managed; a
+program you installed in `~/.local/bin` under the same name is never replaced.
+A program the active connection doesn't list runs unchanged, with exactly the
+environment it was given. When no connection's services are available, it also
+runs unchanged, with a warning.
 
 `gh` gets one addition: when it has no login of its own (`GH_TOKEN`,
 `GITHUB_TOKEN` or `hosts.yml`), it is given a placeholder token for the proxy's
 GitHub rule to replace.
 
-The client selects the only active connection automatically. For multiple
-connections to the same remote user, use `--connection NAME` or
-`ENCLO_CONNECTION`; the command-line option takes precedence. Connection names
-and proxy listener ports must be distinct on that target.
+The client uses the active connection automatically; a leading
+`--connection NAME` from older configuration is accepted and ignored.
 
 Stopping services withdraws their settings but leaves the installed client.
 Updates are atomic, and installation refuses to overwrite an unmanaged existing
@@ -581,13 +577,12 @@ For example, in the target user's `~/.aws/config`:
 
 ```ini
 [profile development]
-credential_process = /home/tim/.local/bin/enclo --connection work aws-credentials myprofile
+credential_process = /home/tim/.local/bin/enclo aws-credentials myprofile
 region = us-east-1
 ```
 
 Replace the executable path with that user's absolute home path and `myprofile`
-with the host provider profile. `--connection` can be omitted when only one
-connection is active, or supplied through `ENCLO_CONNECTION`. Services must be
+with the host provider profile. Services must be
 running; the helper does not start host services. No separate helper binary or
 image rebuild is needed. `--socket PATH` overrides the selected secrets socket.
 
@@ -743,9 +738,10 @@ Machine initialization happens before services; development initialization that
 needs credentials happens after services are ready.
 
 Host and remote paths, user identities, and runtime directories must be separate.
-Per-connection remote runtime directories prevent socket collisions. Multiple
-shells share a service instance; separate connections must not overwrite each
-other's endpoints, environment, or trust settings. Repository-local configuration
+Per-generation remote runtime directories prevent socket collisions. Multiple
+shells share a service instance; only one connection holds a target, and a
+replacing connection withdraws the replaced one's endpoints, environment and
+trust settings. Repository-local configuration
 must retain the current restriction against granting itself additional secrets
 or forwarding permissions.
 

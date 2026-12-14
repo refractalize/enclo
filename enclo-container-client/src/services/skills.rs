@@ -7,12 +7,7 @@ const ROOTS: &[&str] = &[".agents/skills", ".claude/skills", ".cline/skills"];
 
 // Store the previous bytes as well as ownership, so upgrades can distinguish
 // an older generated skill from a user edit without another hashing dependency.
-pub(super) fn reconcile(
-    home: &Path,
-    root: &Path,
-    connection: &str,
-    replacement: Option<&Settings>,
-) -> Result<()> {
+pub(super) fn reconcile(home: &Path, root: &Path, replacement: Option<&Settings>) -> Result<()> {
     for (name, body, manifest) in [
         ("enclo", SKILL, "installed-skills.json"),
         (
@@ -26,14 +21,13 @@ pub(super) fn reconcile(
             "installed-web-skills.json",
         ),
     ] {
-        reconcile_skill(home, root, connection, replacement, name, body, manifest)?;
+        reconcile_skill(home, root, replacement, name, body, manifest)?;
     }
     Ok(())
 }
 fn reconcile_skill(
     home: &Path,
     root: &Path,
-    connection: &str,
     replacement: Option<&Settings>,
     skill: &str,
     body: &str,
@@ -50,24 +44,11 @@ fn reconcile_skill(
                 || settings.env.contains_key("ENCLO_SECRETS_SOCKET")
         }
     };
-    let mut desired = BTreeSet::new();
-    // Unreadable settings of another connection are skipped (reconciling shims warns);
-    // their destinations are unknown, so every owned destination is then left
-    // in place as if that connection still wanted it.
-    let mut complete = true;
-    for (_, settings) in other_settings(root, connection, false)? {
-        match settings {
-            Some(settings) if enabled(&settings) => desired.extend(settings.skill_directories),
-            Some(_) => (),
-            None => complete = false,
-        }
-    }
-    let requested: BTreeSet<_> = replacement
+    let desired: BTreeSet<_> = replacement
         .filter(|s| enabled(s))
         .into_iter()
         .flat_map(|settings| settings.skill_directories.iter().cloned())
         .collect();
-    desired.extend(requested.iter().cloned());
     let manifest = root.join(manifest);
     let mut owned: BTreeMap<String, String> = match fs::symlink_metadata(&manifest) {
         Ok(meta) => {
@@ -86,18 +67,12 @@ fn reconcile_skill(
         owned.keys().all(|p| ROOTS.contains(&p.as_str())),
         "invalid agent skill manifest directory"
     );
-    if !complete {
-        desired.extend(owned.keys().filter(|p| !requested.contains(*p)).cloned());
-    }
 
     // Preflight every destination before changing any skill. Never adopt a
     // pre-existing file merely because its content happens to match ours.
     let directories: BTreeSet<_> = desired.iter().chain(owned.keys()).cloned().collect();
     let mut current = BTreeMap::new();
     for relative in &directories {
-        if desired.contains(relative) && !requested.contains(relative) {
-            continue; // Another connection owns this destination; leave it alone.
-        }
         let mut path = home.to_owned();
         for part in relative.split('/').chain(std::iter::once(skill)) {
             path.push(part);
@@ -133,9 +108,6 @@ fn reconcile_skill(
         current.insert(relative.clone(), contents);
     }
     for relative in directories {
-        if desired.contains(&relative) && !requested.contains(&relative) {
-            continue;
-        }
         let dir = home.join(&relative).join(skill);
         let file = dir.join("SKILL.md");
         if desired.contains(&relative) {

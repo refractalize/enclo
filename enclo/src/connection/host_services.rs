@@ -620,10 +620,7 @@ impl HostServices {
             env.push_str(&format!("export {name}={}\n", quote(value)));
         }
         if profile.services.client().is_some() {
-            env.push_str(&format!(
-                "export ENCLO_CONNECTION={}\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
-                quote(&self.connection_name)
-            ));
+            env.push_str("export PATH=\"$HOME/.local/bin:$PATH\"\n");
         }
         self.settings = settings;
         remote(

@@ -608,7 +608,7 @@ secret = "PROXY_ONLY"
     assert!(f.root.join("remote-home/.local/bin/enclo").is_file());
     let active = f
         .root
-        .join("remote-home/.local/state/enclo/connections/profile/active.json");
+        .join("remote-home/.local/state/enclo/active.json");
     assert_eq!(
         fs::metadata(&active).unwrap().permissions().mode() & 0o777,
         0o600

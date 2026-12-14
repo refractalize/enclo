@@ -95,9 +95,15 @@ targets are unaffected. The aim is to remove complexity, not add it.
 - Proxy-port, desktop, web hostname and tunnel port conflict handling between
   connections on the same target, and the docs advice to choose another
   `remote_proxy_port` for simultaneous connections.
-- `host restart`/`recreate` stop and restore at most one connection.
+- `host restart`/`recreate` stop and restore at most one connection per target.
+  (They still handle a list: one container can have connections for different
+  remote users, and forward-only connections that don't claim it.)
+- A leading `--connection NAME` is still accepted and ignored, so existing AWS
+  `credential_process` lines keep working.
 
 ## Order
+
+Steps 1–3 are done.
 
 1. Target-side lock, `owner.json`, the local pre-check, and the refusal message.
 2. `--replace`: local stop, eviction from other computers, and the evicted

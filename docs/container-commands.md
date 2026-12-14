@@ -4,7 +4,7 @@ Inside the container, the `enclo` binary is the `enclo-container-client`. It pro
 
 Starting services for a connection that uses the target client (secrets, web publishing, tunnels, agent skills or shims) installs it at `~/.local/bin/enclo` on the SSH target. The client is the installed build matching the target's architecture (from `uname -m` on the target).
 
-The client selects the only active connection automatically. Only one connection can be active on a target user at a time (see [One connection per target](ssh-environments.md#one-connection-per-target)). Targets that still have several, published by older enclo versions, can select one with `enclo --connection NAME COMMAND` or `ENCLO_CONNECTION`; the command-line option takes precedence.
+Only one connection can be active on a target user at a time (see [One connection per target](ssh-environments.md#one-connection-per-target)), and the client uses its settings automatically, also in shells opened by a connection it replaced. A leading `--connection NAME`, used by older versions to choose between connections, is accepted and ignored, so existing configuration such as AWS `credential_process` lines keeps working.
 
 Commands that accept `--socket` use `ENCLO_SECRETS_SOCKET` by default, falling back to `/run/enclo/secrets/secrets.sock`.
 
@@ -158,11 +158,11 @@ are called by name. See [program shims](ssh-environments.md#program-shims).
 
 ## `enclo aws-credentials PROFILE [--socket PATH]`
 
-Fetch AWS credentials for the named profile and write the provider’s `credential_process` JSON to stdout. For example, an AWS config on the target can select the `work` connection and the host’s `prod` credentials profile. Use the installed client’s absolute path for your target user.
+Fetch AWS credentials for the named profile and write the provider’s `credential_process` JSON to stdout. For example, an AWS config on the target can use the host’s `prod` credentials profile. Use the installed client’s absolute path for your target user.
 
 ```ini
 [profile development]
-credential_process = /home/developer/.local/bin/enclo --connection work aws-credentials prod
+credential_process = /home/developer/.local/bin/enclo aws-credentials prod
 ```
 
 ## Client config (`client.toml`)

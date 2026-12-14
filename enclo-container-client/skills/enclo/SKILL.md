@@ -10,10 +10,8 @@ installed client at `$HOME/.local/bin/enclo`; its commands and available service
 depend on the host's configured policy. Installing this skill does not grant
 access to additional resources.
 
-The client discovers active service settings automatically. Enclo sessions select
-their connection through `ENCLO_CONNECTION`. If multiple connections are active
-and none is selected, use `enclo --connection NAME ...` with the intended
-connection. Do not guess a different account or connection to bypass a denial.
+The client discovers the active connection's service settings automatically.
+Do not guess a different account or connection to bypass a denial.
 
 ## Private GitHub and authenticated HTTP
 
@@ -53,10 +51,10 @@ profile and the actual absolute client path:
 
 ```ini
 [profile project]
-credential_process = /home/USER/.local/bin/enclo --connection CONNECTION aws-credentials HOST_PROFILE
+credential_process = /home/USER/.local/bin/enclo aws-credentials HOST_PROFILE
 ```
 
-Replace `USER`, `CONNECTION`, and `HOST_PROFILE` with the actual values; the local
+Replace `USER` and `HOST_PROFILE` with the actual values; the local
 AWS profile name can differ from the host credential profile. Then run commands
 with that profile, for example `aws --profile project sts get-caller-identity`.
 AWS SDKs supporting `credential_process` can use the same profile. Do not execute

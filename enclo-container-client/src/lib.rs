@@ -8,7 +8,7 @@ use std::{
 /// Send a registration request and keep a foreground lease alive until disconnect.
 pub fn registration(action: &impl Serialize, leased: bool, key: &str, service: &str) -> Result<()> {
     let path = std::env::var_os(key)
-        .with_context(|| format!("{service} is unavailable on the selected connection"))?;
+        .with_context(|| format!("{service} is unavailable on the active connection"))?;
     let mut socket =
         UnixStream::connect(path).with_context(|| format!("connect to {service} service"))?;
     serde_json::to_writer(&socket, &action)?;

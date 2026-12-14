@@ -27,9 +27,6 @@ fn default_socket() -> PathBuf {
     after_help = "Installed components provide additional commands, including web and tunnel. Run enclo COMMAND --help for options."
 )]
 struct Cli {
-    /// Select active services installed for this user (defaults to the only active connection)
-    #[arg(long, global = true)]
-    connection: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -166,21 +163,18 @@ async fn main() -> anyhow::Result<()> {
         )
     } else {
         let mut words = &argv[1..];
-        let mut selected = None;
-        if let Some(option) = words.first().and_then(|v| v.to_str()) {
-            if option == "--connection" {
-                selected = Some(
-                    words
-                        .get(1)
-                        .and_then(|v| v.to_str())
-                        .ok_or_else(|| anyhow::anyhow!("--connection requires a name"))?,
-                );
-                words = &words[2..];
-            } else if let Some(name) = option.strip_prefix("--connection=") {
-                selected = Some(name);
-                words = &words[1..];
-            }
+        // A target has one connection's services. Configuration written for
+        // earlier versions, such as AWS credential_process lines, may still
+        // select one first; the selector is accepted and ignored.
+        match words.first().and_then(|v| v.to_str()) {
+            Some("--connection") if words.len() >= 2 => words = &words[2..],
+            Some(option) if option.starts_with("--connection=") => words = &words[1..],
+            _ => {}
         }
+        let argv: Vec<_> = std::iter::once(argv[0].clone())
+            .chain(words.iter().cloned())
+            .collect();
+        let mut words = &argv[1..];
         let name = words.first().and_then(|v| v.to_str()).unwrap_or("--help");
         match name {
             "service-install" | "service-remove" | "service-hold" => {
@@ -188,21 +182,9 @@ async fn main() -> anyhow::Result<()> {
             }
             _ => {}
         }
-        // Older built-in commands also accepted a global selector after the verb.
-        let legacy_selector = if selected.is_none()
-            && words.iter().skip(1).take_while(|v| *v != "--").any(|v| {
-                v == "--connection" || v.to_str().is_some_and(|s| s.starts_with("--connection="))
-            }) {
-            Cli::try_parse_from(&argv)
-                .ok()
-                .and_then(|cli| cli.connection)
-        } else {
-            None
-        };
-        let selector = selected.or(legacy_selector.as_deref());
         let help = matches!(name, "-h" | "--help" | "help");
-        let generation = match services::load(selector) {
-            Err(_) if help && selector.is_none() => None,
+        let generation = match services::load() {
+            Err(_) if help => None,
             result => result?,
         };
         // Selection only returns generations that are private to this user,
@@ -225,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 commands.sort();
                 println!(
-                    "Usage: enclo [--connection NAME] COMMAND [ARGS...]\n\nAvailable commands: {}",
+                    "Usage: enclo COMMAND [ARGS...]\n\nAvailable commands: {}",
                     commands.join(", ")
                 );
                 return Ok(());
@@ -241,8 +223,9 @@ async fn main() -> anyhow::Result<()> {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
                 "invalid component command"
             );
-            let path = services::component(&generation, command)
-                .ok_or_else(|| anyhow::anyhow!("selected connection does not provide {command}"))?;
+            let path = services::component(&generation, command).ok_or_else(|| {
+                anyhow::anyhow!("the active connection does not provide {command}")
+            })?;
             let mut child = std::process::Command::new(path);
             child.args(&words[1..]);
             if name == "help" {
