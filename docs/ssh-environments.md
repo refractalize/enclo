@@ -550,10 +550,10 @@ embedded in the skill; the client resolves active connection settings at use.
 
 Services setup installs the skill before reporting readiness. Reload/restart
 refreshes it; disabling or removing `[services.agent_skills]` followed by reload
-withdraws it. Stopping services also withdraws the skill unless another published
-connection for the same target user still requests that destination. Recreating
-a container reinstalls it when services start again. Multiple connections share
-one skill per destination; old generations cannot remove a newer owner's skill.
+withdraws it. Stopping services also withdraws the skill. A connection that takes
+the target over installs exactly the skills its own profile requests, and the
+replaced connection cannot remove them. Recreating a container reinstalls it when
+services start again.
 
 Enclo records ownership and the previously installed content in
 `~/.local/state/enclo/installed-skills.json`. Updates refuse to overwrite
@@ -646,7 +646,7 @@ computer it runs from, and how long ago it started:
 
 ```text
 fixture is in use by connection `work` from laptop, started 12m ago; only one
-connection can be active on a target; stop that connection first
+connection can be active on a target; stop that connection first or use --replace
 ```
 
 The check has two parts:
@@ -687,9 +687,14 @@ interactive terminal asks `Replace it? [y/N]` instead of failing.
   targets, after checking through `/proc` that the processes are the recorded
   holder and its sshd session.
 
-Replacing never closes sessions. Shells and programs started under the replaced
-connection keep its old environment; restart them to use the new connection,
-which also means the new connection's secrets policy applies to them.
+Replacing never closes sessions. The new connection publishes its settings in
+`~/.local/state/enclo/active.json`, replacing the old ones, and the client and
+program shims always prefer that file to what a shell inherited. So `enclo`
+commands and shimmed programs started from an old shell switch to the new
+connection silently, under its secrets policy. Anything that took the old
+connection's environment directly (`HTTPS_PROXY` and CA variables in implicit
+proxy mode, or programs already running) still points at the replaced
+generation, which is gone: restart those shells and programs.
 
 ## Three lifetimes
 

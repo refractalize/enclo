@@ -606,9 +606,7 @@ secret = "PROXY_ONLY"
         String::from_utf8_lossy(&plain.stderr)
     );
     assert!(f.root.join("remote-home/.local/bin/enclo").is_file());
-    let active = f
-        .root
-        .join("remote-home/.local/state/enclo/active.json");
+    let active = f.root.join("remote-home/.local/state/enclo/active.json");
     assert_eq!(
         fs::metadata(&active).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1280,9 +1278,21 @@ fn replace_takes_a_target_over_without_closing_sessions() {
             .unwrap()
             .to_owned()
     };
+    // The target's one set of published settings follows its owner.
+    let active = f.root.join("remote-home/.local/state/enclo/active.json");
+    let published_by = || -> String {
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+        assert!(
+            std::path::Path::new(settings["generation"].as_str().unwrap()).is_dir(),
+            "published generation is gone: {settings}"
+        );
+        settings["connection"].as_str().unwrap().to_owned()
+    };
 
     let a = run(enclo("a", &["connections", "start"], &f.root));
     assert!(a.status.success(), "{}", stderr(&a));
+    assert_eq!(published_by(), "a");
     // A session of the replaced connection outlives the takeover.
     let mut session = enclo("a", &["session", "--", "sleep", "30"], &f.root)
         .spawn()
@@ -1310,6 +1320,7 @@ fn replace_takes_a_target_over_without_closing_sessions() {
     assert!(b.status.success(), "{}", stderr(&b));
     assert_eq!(status("a", &f.root)["supervisor_running"], false);
     assert_eq!(owned_by(), "b");
+    assert_eq!(published_by(), "b");
     assert!(session.try_wait().unwrap().is_none(), "session was closed");
 
     // From elsewhere, the owner is evicted and reports who replaced it.
@@ -1328,11 +1339,19 @@ fn replace_takes_a_target_over_without_closing_sessions() {
     let evicted = status("b", &f.root);
     assert_eq!(evicted["supervisor_running"], true);
     assert_eq!(evicted["transport_ready"], false);
+    // The evicted connection withdrew nothing of its replacement's.
+    assert_eq!(published_by(), "b");
+    assert_eq!(
+        status("b", &other_runtime)["transport_ready"],
+        true,
+        "the replacement must stay connected"
+    );
 
     // A session can take the target back.
     let back = run(enclo("a", &["session", "--replace", "--", "true"], &f.root));
     assert!(back.status.success(), "{}", stderr(&back));
     assert_eq!(owned_by(), "a");
+    assert_eq!(published_by(), "a");
     wait_for(|| {
         status("b", &other_runtime)["last_error"]
             .as_str()

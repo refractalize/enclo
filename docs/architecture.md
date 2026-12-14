@@ -29,6 +29,8 @@ SSH process. Ending a session leaves the host and services running; stopping
 services leaves existing sessions running. A connection that runs the target
 client claims its target (a machine plus remote user) by holding a lock there for
 the life of its transport, so only one such connection serves a target at a time.
+Only the owner publishes settings on the target, in a single `active.json` that
+the container client and shims prefer to any services a shell inherited.
 
 Private local control sockets identify live supervisors and session owners.
 `status` reads these registries and Podman's scoped host list without starting

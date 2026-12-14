@@ -103,7 +103,7 @@ targets are unaffected. The aim is to remove complexity, not add it.
 
 ## Order
 
-Steps 1–3 are done.
+Steps 1–4 are done.
 
 1. Target-side lock, `owner.json`, the local pre-check, and the refusal message.
 2. `--replace`: local stop, eviction from other computers, and the evicted
