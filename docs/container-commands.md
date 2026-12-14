@@ -4,7 +4,7 @@ Inside the container, the `enclo` binary is the `enclo-container-client`. It pro
 
 Starting services for a connection that uses the target client (secrets, web publishing, tunnels, agent skills or shims) installs it at `~/.local/bin/enclo` on the SSH target. The client is the installed build matching the target's architecture (from `uname -m` on the target).
 
-The client selects the only active connection automatically. If several connections are active for the same target user, select one with `enclo --connection NAME COMMAND` or set `ENCLO_CONNECTION`. The command-line option takes precedence.
+The client selects the only active connection automatically. Only one connection can be active on a target user at a time (see [One connection per target](ssh-environments.md#one-connection-per-target)). Targets that still have several, published by older enclo versions, can select one with `enclo --connection NAME COMMAND` or `ENCLO_CONNECTION`; the command-line option takes precedence.
 
 Commands that accept `--socket` use `ENCLO_SECRETS_SOCKET` by default, falling back to `/run/enclo/secrets/secrets.sock`.
 

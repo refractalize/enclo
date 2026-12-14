@@ -876,3 +876,84 @@ fn installation_accepts_symlinked_and_user_group_writable_directories() {
         );
     }
 }
+#[test]
+fn service_hold_claims_the_target_until_stdin_closes() {
+    use std::io::{BufRead, BufReader};
+    let home = tempfile::tempdir().unwrap();
+    let hold = |name: &str, start: &str| {
+        command(home.path())
+            .args(["service-hold", name, "laptop", start])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first_line = |child: &mut std::process::Child| {
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let mut owner = hold("work", "aa01");
+    assert_eq!(first_line(&mut owner)["status"], "held");
+    let root = home.path().join(".local/state/enclo");
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(record["connection"], "work");
+    assert_eq!(record["computer"], "laptop");
+    assert_eq!(
+        fs::metadata(root.join("owner.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // A second connection is refused and told who owns the target.
+    let mut other = hold("personal", "bb02");
+    let reply = first_line(&mut other);
+    assert_eq!(reply["status"], "busy");
+    assert_eq!(reply["owner"]["connection"], "work");
+    assert_eq!(reply["owner"]["computer"], "laptop");
+    assert!(reply["owner"]["started"].as_u64().is_some());
+    assert_eq!(other.wait().unwrap().code(), Some(3));
+
+    // Closing stdin releases the claim and withdraws the record.
+    drop(owner.stdin.take());
+    assert!(owner.wait().unwrap().success());
+    assert!(!root.join("owner.json").exists());
+    let mut next = hold("personal", "cc03");
+    assert_eq!(first_line(&mut next)["status"], "held");
+    drop(next.stdin.take());
+    assert!(next.wait().unwrap().success());
+
+    // A killed holder still releases the lock; its stale record is replaced.
+    let mut killed = hold("work", "dd04");
+    assert_eq!(first_line(&mut killed)["status"], "held");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let mut after = hold("personal", "ee05");
+    assert_eq!(first_line(&mut after)["status"], "held");
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(record["start"], "ee05");
+    drop(after.stdin.take());
+    after.wait().unwrap();
+
+    for args in [
+        ["bad name", "laptop", "aa"],
+        ["work", "", "aa"],
+        ["work", "laptop", "not-hex"],
+    ] {
+        let output = command(home.path())
+            .arg("service-hold")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+    }
+}

@@ -669,6 +669,11 @@ impl HostServices {
             let _ = fs::remove_file(root.join(GROUP_RECORD));
         }
     }
+    /// The target client uploaded into this generation, when there is one.
+    pub fn remote_client(&self, profile: &ConnectionProfile) -> Option<String> {
+        profile.services.client()?;
+        self.remote.as_ref().map(|dir| format!("{dir}/bin/enclo"))
+    }
     pub fn environment_file(&self) -> Option<String> {
         self.remote.as_ref().map(|dir| format!("{dir}/env.sh"))
     }

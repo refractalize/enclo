@@ -50,6 +50,13 @@ enum Command {
     ServiceInstall { name: String },
     #[command(hide = true)]
     ServiceRemove { name: String, generation: PathBuf },
+    /// Claim the target for a connection until stdin closes.
+    #[command(hide = true)]
+    ServiceHold {
+        name: String,
+        computer: String,
+        start: String,
+    },
     /// Prepare a provider to authenticate through the host proxy
     Auth {
         #[command(subcommand)]
@@ -173,7 +180,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let name = words.first().and_then(|v| v.to_str()).unwrap_or("--help");
         match name {
-            "service-install" | "service-remove" => {
+            "service-install" | "service-remove" | "service-hold" => {
                 return manage_install(Cli::parse_from(&argv).command)
             }
             _ => {}
@@ -244,7 +251,9 @@ async fn main() -> anyhow::Result<()> {
         Cli::parse_from(&argv)
     };
     match cli.command {
-        Command::ServiceInstall { .. } | Command::ServiceRemove { .. } => {
+        Command::ServiceInstall { .. }
+        | Command::ServiceRemove { .. }
+        | Command::ServiceHold { .. } => {
             anyhow::bail!("installation requires the launcher")
         }
         Command::External(args) => anyhow::bail!(
@@ -299,6 +308,11 @@ fn manage_install(command: Command) -> anyhow::Result<()> {
             services::install(&name, serde_json::from_reader(std::io::stdin())?)
         }
         Command::ServiceRemove { name, generation } => services::remove(&name, &generation),
+        Command::ServiceHold {
+            name,
+            computer,
+            start,
+        } => services::hold(&name, &computer, &start),
         _ => anyhow::bail!("unknown installation operation"),
     }
 }

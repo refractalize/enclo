@@ -1115,3 +1115,103 @@ fn start_after_a_killed_supervisor_retires_its_orphaned_transport() {
         .status
         .success());
 }
+
+#[test]
+#[ignore = "requires temporary sshd and local sockets"]
+fn only_one_connection_can_claim_a_target() {
+    let mut f = Fixture::new();
+    f.start_sshd();
+    let http = f.start_http();
+    let other_runtime = f.root.join("other-runtime");
+    fs::create_dir(&other_runtime).unwrap();
+    fs::set_permissions(&other_runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            f.root.join(format!("{name}.toml")),
+            "[target]\nssh='fixture'\nconfig='ssh_config'\n[services.tunnel]\nenabled=true\n",
+        )
+        .unwrap();
+    }
+    let port = unused_port();
+    // Connections that don't run the target client don't claim it.
+    fs::write(
+        f.root.join("c.toml"),
+        format!("[target]\nssh='fixture'\nconfig='ssh_config'\n[[forwards]]\ndirection='local'\nspec='127.0.0.1:{port}:127.0.0.1:{http}'\n"),
+    )
+    .unwrap();
+    let connections = |name: &str, action: &str, runtime: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file")
+            .args(["connections", action, "--profile"])
+            .arg(f.root.join(format!("{name}.toml")))
+            .arg("--runtime-dir")
+            .arg(runtime);
+        cmd.output().unwrap()
+    };
+    struct Stop(Vec<Command>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            for cmd in &mut self.0 {
+                let _ = cmd.output();
+            }
+        }
+    }
+    let mut stops = Vec::new();
+    for (name, runtime) in [("a", &f.root), ("b", &other_runtime), ("c", &f.root)] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file")
+            .args(["connections", "stop", "--profile"])
+            .arg(f.root.join(format!("{name}.toml")))
+            .arg("--runtime-dir")
+            .arg(runtime);
+        stops.push(cmd);
+    }
+    let _stop = Stop(stops);
+    let stderr =
+        |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let a = connections("a", "start", &f.root);
+    assert!(a.status.success(), "{}", stderr(&a));
+    let owner = f.root.join("remote-home/.local/state/enclo/owner.json");
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&owner).unwrap()).unwrap();
+    assert_eq!(record["connection"], "a");
+
+    // Another supervisor on this computer is refused before connecting.
+    let local = connections("b", "start", &f.root);
+    assert!(!local.status.success());
+    assert!(
+        stderr(&local).contains("in use by connection `a` from this computer"),
+        "{}",
+        stderr(&local)
+    );
+    // One this computer can't see is refused by the target's lock.
+    let remote = connections("b", "start", &other_runtime);
+    assert!(!remote.status.success());
+    let message = stderr(&remote);
+    assert!(
+        message.contains("in use by connection `a` from "),
+        "{message}"
+    );
+    assert!(!message.contains("this computer"), "{message}");
+    assert!(message.contains(", started "), "{message}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&owner).unwrap()).unwrap()
+            ["connection"],
+        "a"
+    );
+
+    let c = connections("c", "start", &f.root);
+    assert!(c.status.success(), "{}", stderr(&c));
+    assert!(http_get(port).ends_with("hello"));
+
+    // Stopping the owner releases the target.
+    let stopped = connections("a", "stop", &f.root);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    wait_for(|| !owner.exists());
+    let b = connections("b", "start", &other_runtime);
+    assert!(b.status.success(), "{}", stderr(&b));
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&owner).unwrap()).unwrap();
+    assert_eq!(record["connection"], "b");
+    assert!(connections("b", "stop", &other_runtime).status.success());
+    assert!(connections("c", "stop", &f.root).status.success());
+}

@@ -3,6 +3,7 @@ use crate::lifecycle::{Environment, Machine, MachineOwnership, Services, Session
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+mod claim;
 pub mod host_services;
 pub mod service_restart;
 pub mod supervisor;
@@ -347,6 +348,15 @@ impl Runtime {
         Ok(())
     }
 
+    /// A remote session multiplexed over the service transport; it ends with it.
+    fn session_command(&self) -> Command {
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-F", "none", "-S"])
+            .arg(self.socket())
+            .args(["-o", "ControlMaster=no", "-T"]);
+        cmd.kill_on_drop(true);
+        cmd
+    }
     fn control_command(&self, operation: &str) -> Command {
         // Control requests use the existing master, not host configuration.
         // In particular, don't accidentally add forwards from ~/.ssh/config.
@@ -396,6 +406,9 @@ pub struct SshServices {
     persistent_sites: web::PersistentSites,
     source_revision: Option<String>,
     desktop: Option<crate::desktop::Desktop>,
+    /// The resolved target, for connections that claim it.
+    identity: Option<String>,
+    claim: Option<claim::Holder>,
 }
 #[async_trait]
 impl Services for SshServices {
@@ -421,6 +434,9 @@ impl Services for SshServices {
         let mut errors = Vec::new();
         if self.owns_socket {
             let _ = fs::remove_file(self.runtime.dir.join("ready"));
+        }
+        if let Some(claim) = self.claim.take() {
+            claim.release().await;
         }
         if let Some(tunnel) = self.tunnel.take() {
             self.persistent_tunnels = tunnel.stop().await;
@@ -464,6 +480,12 @@ impl Services for SshServices {
     }
     async fn wait(&mut self) -> Result<()> {
         if let Some(child) = &mut self.child {
+            if let Some(claim) = &mut self.claim {
+                tokio::select! {
+                    status = child.wait() => bail!("SSH service transport exited: {}", status?),
+                    status = claim.lost() => bail!("the claim on the target ended: {status}"),
+                }
+            }
             let status = child.wait().await?;
             bail!("SSH service transport exited: {status}");
         }
@@ -479,6 +501,14 @@ impl SshServices {
         // recovery keeps its journal and retries on a later start.
         web::recover(&self.runtime, &self.profile).await;
         self.retire_orphans().await?;
+        // Connections that publish to the target claim it; refuse early when
+        // another supervisor here already serves the same target.
+        self.identity = None;
+        if self.profile.services.client().is_some() {
+            let identity = claim::identity(&self.profile).await?;
+            claim::check_local(&self.runtime, &identity).await?;
+            self.identity = Some(identity);
+        }
         self.owns_socket = true;
         let _ = fs::remove_file(self.runtime.dir.join("ready"));
         // A killed supervisor can leave the prior generation's environment pointer.
@@ -542,6 +572,25 @@ impl SshServices {
         let mut forwards = self.profile.forwards.clone();
         if let Some(host) = &mut self.host {
             forwards.extend(host.prepare_remote(&self.profile).await?);
+            // Claim before forwarding into the target or publishing settings.
+            if let Some(client) = host.remote_client(&self.profile) {
+                let connection = self
+                    .runtime
+                    .dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("connection runtime has no name")?
+                    .to_owned();
+                self.claim = Some(
+                    claim::Holder::acquire(
+                        &self.runtime,
+                        &self.profile.target.ssh,
+                        &client,
+                        &connection,
+                    )
+                    .await?,
+                );
+            }
         }
         for forward in &forwards {
             let mut cmd = self.runtime.control_command("forward");
@@ -785,6 +834,8 @@ fn environment(
             persistent_sites: BTreeMap::new(),
             source_revision: None,
             desktop: None,
+            identity: None,
+            claim: None,
         },
         SshSessions {
             profile: session_profile,

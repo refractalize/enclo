@@ -18,6 +18,9 @@ pub struct Status {
     pub loaded_revision: Option<String>,
     pub configured_revision: Option<String>,
     pub target: Option<String>,
+    /// `user@hostname:port` of a target this connection claims.
+    pub target_identity: Option<String>,
+    pub claims_target: bool,
     pub forwards: Vec<Forward>,
     pub last_error: Option<String>,
     pub secrets: Option<host_services::Status>,
@@ -75,6 +78,8 @@ fn stopped(path: &Path) -> Status {
         loaded_revision: None,
         configured_revision: None,
         target: None,
+        target_identity: None,
+        claims_target: false,
         forwards: vec![],
         last_error: None,
         secrets: None,
@@ -165,6 +170,8 @@ fn snapshot(path: &Path, services: &SshServices, error: &Option<String>) -> Resu
         loaded_revision: Some(profile_revision(&services.profile)?),
         configured_revision: services.source_revision.clone(),
         target: Some(services.profile.target.ssh.clone()),
+        target_identity: services.identity.clone(),
+        claims_target: services.profile.services.client().is_some(),
         forwards: services.profile.forwards.clone(),
         last_error: error.clone(),
         desktop_running: services.desktop.is_some(),
@@ -275,6 +282,8 @@ async fn run_inner(
         persistent_sites: BTreeMap::new(),
         source_revision,
         desktop: None,
+        identity: None,
+        claim: None,
     };
     let started = tokio::select! { result = services.ensure_ready() => result, result = &mut signal => result.and_then(|_| Err(anyhow::anyhow!("connection startup interrupted"))) };
     if let Err(error) = started {

@@ -360,6 +360,95 @@ pub fn remove(name: &str, generation: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Hold the target's ownership lock for connection `name` until stdin closes,
+/// which happens when the connection's SSH transport ends. Prints one JSON line:
+/// `{"status":"held"}`, or `{"status":"busy","owner":...}` with the current
+/// owner's record (exit status 3). The kernel releases the lock however this
+/// process ends, so a dead connection never keeps the target.
+pub fn hold(name: &str, computer: &str, start: &str) -> Result<()> {
+    ensure!(name_ok(name), "invalid connection name");
+    ensure!(
+        !computer.is_empty() && computer.len() <= 255 && computer.chars().all(|c| !c.is_control()),
+        "invalid computer name"
+    );
+    ensure!(
+        !start.is_empty() && start.len() <= 64 && start.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid start id"
+    );
+    let home = home()?;
+    directory(&home.join(".local"), false)?;
+    directory(&home.join(".local/state"), false)?;
+    let root = root()?;
+    directory(&root, true)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join(OWNER_LOCK))?;
+    let meta = lock.metadata()?;
+    ensure!(
+        meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "the target ownership lock must be a private file owned by you"
+    );
+    let record = root.join(OWNER_RECORD);
+    let mut out = std::io::stdout().lock();
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        ensure!(
+            error.kind() == std::io::ErrorKind::WouldBlock,
+            "lock the target: {error}"
+        );
+        // Only a message: the lock, not this record, decides ownership.
+        let owner = read_owner(&record).unwrap_or(serde_json::Value::Null);
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({"status": "busy", "owner": owner})
+        )?;
+        out.flush()?;
+        std::process::exit(3);
+    }
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let owner = serde_json::json!({
+        "connection": name,
+        "computer": computer,
+        "start": start,
+        "started": started,
+    });
+    atomic(&record, &serde_json::to_vec(&owner)?, 0o600)?;
+    writeln!(out, "{}", serde_json::json!({"status": "held"}))?;
+    out.flush()?;
+    drop(out);
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = [0u8; 256];
+    while matches!(std::io::Read::read(&mut stdin, &mut buf), Ok(n) if n > 0) {}
+    // Withdraw the record only if it is still ours.
+    if read_owner(&record).is_some_and(|o| o["start"] == start) {
+        let _ = fs::remove_file(&record);
+    }
+    drop(lock);
+    Ok(())
+}
+const OWNER_LOCK: &str = "owner.lock";
+const OWNER_RECORD: &str = "owner.json";
+fn read_owner(path: &Path) -> Option<serde_json::Value> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() > 4096 {
+        return None;
+    }
+    serde_json::from_reader(file).ok()
+}
+
 mod skills;
 pub fn load(selected: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(load_settings(selected)?.map(|settings| settings.generation))

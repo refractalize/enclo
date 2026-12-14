@@ -436,8 +436,9 @@ shells through `ENCLO_SECRETS_SOCKET`.
 Startup validates the policy and CA, starts the host service, and establishes SSH
 remote forwards. The host HTTP listener binds an allocated `127.0.0.1` port,
 overriding `proxy.listen`; the socket path also overrides the policy's socket
-path. The target listener uses `127.0.0.1:remote_proxy_port` (default 18080). Choose
-another target port for simultaneous connections to the same machine. Each
+path. The target listener uses `127.0.0.1:remote_proxy_port` (default 18080). Only
+one connection can serve a target at a time (see
+[One connection per target](#one-connection-per-target)). Each
 service generation gets fresh proxy authentication credentials and a private
 remote directory created with `mktemp`, mode 0700.
 
@@ -639,6 +640,37 @@ services-env              # remote environment filename only, not its contents
 Existing `[[forwards]]` still work alongside managed secrets for development
 servers and other already-running services. Arbitrary host-process definitions
 and SSH-agent service management are not added by this slice.
+
+## One connection per target
+
+A target is a machine plus a remote user. Several profiles may point at the
+same target, but only one connection that runs the target client (secrets, web
+publishing, tunnels, agent skills or shims) can be active on it at a time.
+Starting a second one fails, naming the connection that owns the target, the
+computer it runs from, and how long ago it started:
+
+```text
+fixture is in use by connection `work` from laptop, started 12m ago; only one
+connection can be active on a target; stop that connection first
+```
+
+The check has two parts:
+
+- Before connecting, `enclo` asks the other supervisors on this computer (in the
+  same runtime directory) which target they serve. Targets are compared as the
+  user, host name and port that `ssh -G` resolves, so two aliases for one machine
+  and user count as the same target.
+- After connecting, the connection claims the target by holding an exclusive lock
+  on `~/.local/state/enclo/owner.lock` there, through a small `enclo service-hold`
+  process that lives as long as the service transport. It records the owner in
+  `owner.json` beside it for the refusal message. This catches connections from
+  other computers and other runtime directories. The lock is released however the
+  transport ends, including a crash or a lost network, once the target's sshd
+  notices the connection is gone.
+
+Connections that only forward ports, without the target client, don't claim the
+target and can run alongside the owner. Stopping the owner releases the target
+for the next connection.
 
 ## Three lifetimes
 
