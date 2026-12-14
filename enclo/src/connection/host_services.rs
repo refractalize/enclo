@@ -8,12 +8,9 @@ use tokio::io::AsyncWriteExt;
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub secrets: Option<SecretsConfig>,
-    /// Optional target client override, for targets whose architecture or libc
-    /// has no installed build. Relative to the connection profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_binary: Option<PathBuf>,
-    /// The target client: `client_binary`, else the installed build for this
-    /// machine's architecture, resolved when the profile is loaded.
+    /// The installed target client build for this machine's architecture,
+    /// resolved when the profile is loaded. Startup selects another installed
+    /// build when the target's architecture differs.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub client: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,12 +82,6 @@ impl ServiceConfig {
     pub fn client(&self) -> Option<&PathBuf> {
         self.client.as_ref()
     }
-    /// The configured client, including the older `[services.secrets]` location.
-    pub fn client_override(&self) -> Option<&PathBuf> {
-        self.client_binary
-            .as_ref()
-            .or_else(|| self.secrets.as_ref()?.client_binary.as_ref())
-    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -155,9 +146,6 @@ mod skill_tests {
 pub struct SecretsConfig {
     /// Existing, trusted host secrets policy. Relative to the connection profile.
     pub config: PathBuf,
-    /// Older location of `services.client_binary`, still accepted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_binary: Option<PathBuf>,
     #[serde(default = "default_port")]
     pub remote_proxy_port: u16,
     #[serde(default)]
@@ -602,9 +590,6 @@ impl HostServices {
             }
         }
         let client = match profile.services.client() {
-            Some(_) if profile.services.client_override().is_some() => {
-                profile.services.client().cloned()
-            }
             Some(native) => Some(select_client(profile, native).await?),
             None => None,
         };
@@ -628,7 +613,7 @@ impl HostServices {
                 &[],
             )
             .await
-            .with_context(|| format!("the target client {} must run on the target; its architecture/libc must match the target's (set services.client_binary for another build)", binary.display()))?;
+            .with_context(|| format!("the target client {} must run on the target; its architecture/libc must match the target's", binary.display()))?;
         }
         let mut env = String::from("# Private connection environment\n");
         for (name, value) in &settings {
@@ -757,10 +742,15 @@ async fn select_client(profile: &ConnectionProfile, native: &Path) -> Result<Pat
         return Ok(native.to_owned());
     }
     crate::install_layout::bundled_client_for(triple_arch).with_context(|| {
+        let searched = crate::install_layout::target_dirs()
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "no installed enclo-container-client for the target's architecture {machine} \
-             (expected targets/{triple_arch}-unknown-linux-musl or -gnu); install a build \
-             for it or set services.client_binary"
+            "no installed enclo-container-client for the target's architecture {machine}: \
+             looked for {triple_arch}-unknown-linux-musl and {triple_arch}-unknown-linux-gnu \
+             under {searched}"
         )
     })
 }

@@ -59,7 +59,10 @@ Create `hosts/NAME.toml` for local machine configuration and
 `connections/NAME.toml` for connection configuration. These names need not match.
 Use a separate secrets policy file referenced by the connection profile. The
 path in `services.secrets.config` is relative to that connection file; the target
-client is the installed build and is not configured. Container mount strings use literal Podman syntax: resolve legacy `%h`,
+client is the installed build for the target's architecture and is not configured.
+Delete any `client_binary` line from `[services]` or `[services.secrets]`: it is
+no longer accepted, and profiles that still set it fail to load with an unknown
+field error. Container mount strings use literal Podman syntax: resolve legacy `%h`,
 `%r`, `%u`, tilde, and relative paths explicitly. Do not evaluate shell text from
 configuration to expand paths.
 

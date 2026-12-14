@@ -7,13 +7,12 @@ enclo \- in-container enclo client
 .I COMMAND
 [\fIARGS\fR...]
 .SH DESCRIPTION
-When a connection profile sets
-.B services.client_binary
-or
-.BR services.secrets.client_binary ,
+When a connection uses secrets, web publishing, tunnels, agent skills or shims,
 service startup installs the client at
 .I ~/.local/bin/enclo
-on the SSH target.
+on the SSH target. The client is the installed build for the target's
+architecture, as reported by
+.BR "uname \-m" .
 .SH OPTIONS
 .TP
 .B \-\-connection NAME

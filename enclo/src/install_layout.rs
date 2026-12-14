@@ -50,16 +50,26 @@ pub fn native_target_triples() -> Vec<String> {
     triples
 }
 
+/// Directories holding target builds, one `TRIPLE` directory each: the
+/// installation's `PREFIX/share/enclo/targets`, then a build tree's `targets`.
+fn target_dirs_in(exe_dir: &Path) -> [PathBuf; 2] {
+    let prefix = exe_dir.parent().unwrap_or(exe_dir);
+    [prefix.join("share/enclo/targets"), exe_dir.join("targets")]
+}
+
+/// The directories searched for target builds by this installation.
+pub fn target_dirs() -> Vec<PathBuf> {
+    exe_dir()
+        .map(|dir| target_dirs_in(&dir).into())
+        .unwrap_or_default()
+}
+
 fn target_candidates(exe_dir: &Path, triples: &[String], name: &str) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     for triple in triples {
-        candidates.push(
-            exe_dir
-                .join("../share/enclo/targets")
-                .join(triple)
-                .join(name),
-        );
-        candidates.push(exe_dir.join("targets").join(triple).join(name));
+        for dir in target_dirs_in(exe_dir) {
+            candidates.push(dir.join(triple).join(name));
+        }
     }
     // A build tree's own client: native on Linux, and on macOS the client for
     // SSH fixtures on this machine. Installations have no client beside enclo.
@@ -113,9 +123,8 @@ mod tests {
         assert_eq!(
             candidates[..2],
             [
-                bin.join(
-                    "../share/enclo/targets/aarch64-unknown-linux-musl/enclo-container-client"
-                ),
+                root.path()
+                    .join("share/enclo/targets/aarch64-unknown-linux-musl/enclo-container-client"),
                 bin.join("targets/aarch64-unknown-linux-musl/enclo-container-client"),
             ]
         );

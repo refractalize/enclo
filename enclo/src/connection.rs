@@ -84,18 +84,12 @@ impl ConnectionProfile {
             *config = config.canonicalize().context("resolve SSH config")?;
         }
         let services = &mut profile.services;
-        let secrets_files = services
-            .secrets
-            .iter_mut()
-            .flat_map(|s| std::iter::once(&mut s.config).chain(s.client_binary.iter_mut()));
+        let secrets_files = services.secrets.iter_mut().map(|s| &mut s.config);
         let web_files = services
             .web
             .iter_mut()
             .flat_map(|web| web.binary.iter_mut().chain(web.ca_certificate.iter_mut()));
-        for file in secrets_files
-            .chain(services.client_binary.iter_mut())
-            .chain(web_files)
-        {
+        for file in secrets_files.chain(web_files) {
             if file.is_relative() {
                 *file = path.parent().unwrap_or(Path::new(".")).join(&*file);
             }
@@ -103,9 +97,9 @@ impl ConnectionProfile {
                 .canonicalize()
                 .with_context(|| format!("resolve connection service file {}", file.display()))?;
         }
-        // Services that run the target client use `client_binary` when set, else
-        // the installed build for this machine's architecture. Startup selects
-        // another installed build when the target's architecture differs.
+        // Services that run the target client use the installed build for this
+        // machine's architecture. Startup selects another installed build when
+        // the target's architecture differs.
         let services = &profile.services;
         if services.secrets.is_some()
             || services.web.is_some()
@@ -113,10 +107,7 @@ impl ConnectionProfile {
             || services.agent_skills.enabled
             || !services.shims.programs.is_empty()
         {
-            profile.services.client = match services.client_override() {
-                Some(path) => Some(path.clone()),
-                None => crate::install_layout::bundled_client(),
-            };
+            profile.services.client = crate::install_layout::bundled_client();
         }
         profile.validate()?;
         Ok(profile)
@@ -126,29 +117,20 @@ impl ConnectionProfile {
         for (name, path) in self.services.target_helpers() {
             ensure!(path.is_file(), "missing {name} at {}", path.display());
         }
-        ensure!(
-            self.services.client_binary.is_none()
-                || self
-                    .services
-                    .secrets
-                    .as_ref()
-                    .is_none_or(|s| s.client_binary.is_none()),
-            "set client_binary in [services] or [services.secrets], not both"
-        );
         if let Some(tunnel) = &self.services.tunnel {
             tunnel.validate()?;
         }
         if self.services.tunnels_enabled() {
             ensure!(
                 self.services.client().is_some(),
-                "tunnels require an installed target build of enclo-container-client for this architecture, or services.client_binary"
+                "tunnels require an installed target build of enclo-container-client for this architecture"
             );
         }
         if let Some(web) = &self.services.web {
             web.validate()?;
             ensure!(
                 self.services.client().is_some(),
-                "web publishing requires an installed target build of enclo-container-client for this architecture, or services.client_binary"
+                "web publishing requires an installed target build of enclo-container-client for this architecture"
             );
         }
         if !self.services.shims.programs.is_empty() {
@@ -156,13 +138,13 @@ impl ConnectionProfile {
             ensure!(
                 self.services.client().is_some()
                     && self.services.secrets.is_some(),
-                "services.shims requires the secrets proxy and an installed target build of enclo-container-client for this architecture, or services.client_binary"
+                "services.shims requires the secrets proxy and an installed target build of enclo-container-client for this architecture"
             );
         }
         if self.services.agent_skills.enabled {
             ensure!(
                 self.services.client().is_some(),
-                "services.agent_skills requires an installed target build of enclo-container-client for this architecture, or services.client_binary"
+                "services.agent_skills requires an installed target build of enclo-container-client for this architecture"
             );
             ensure!(
                 !self.services.agent_skills.agents.is_empty(),
@@ -932,28 +914,6 @@ mod tests {
         assert!(
             toml::from_str::<ConnectionProfile>(&format!("{base}[services]\nclient='c'")).is_err()
         );
-    }
-    #[test]
-    fn client_binary_overrides_the_installed_client_in_either_location() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("secrets.toml"), "").unwrap();
-        fs::write(dir.path().join("client"), "").unwrap();
-        let load = |services: &str| {
-            let path = dir.path().join("work.toml");
-            fs::write(&path, format!("[target]\nssh='example'\n{services}")).unwrap();
-            ConnectionProfile::load(&path)
-        };
-        let client = dir.path().join("client").canonicalize().unwrap();
-        for services in [
-            "[services]\nclient_binary='client'\n[services.agent_skills]\nenabled=true",
-            "[services.secrets]\nconfig='secrets.toml'\nclient_binary='client'",
-        ] {
-            let profile = load(services).unwrap();
-            assert_eq!(profile.services.client(), Some(&client), "{services}");
-            assert_eq!(profile.services.client_override(), Some(&client));
-        }
-        assert!(load("[services]\nclient_binary='client'\n[services.secrets]\nconfig='secrets.toml'\nclient_binary='client'").is_err());
-        assert!(load("[services]\nclient_binary='missing'").is_err());
     }
     #[test]
     fn tunnel_host_port_allowlist_is_validated() {

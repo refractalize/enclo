@@ -427,19 +427,10 @@ musl build, or a gnu build), or in a build tree the `enclo-container-client`
 beside `enclo`. Startup asks the target for `uname -m`: a target with this
 machine's architecture, as local containers have, uses the native build; another
 architecture uses the installed `targets/ARCH-unknown-linux-musl` (or `-gnu`)
-build for it, and startup fails naming the target's architecture when none is
-installed. `enclo-web` and `enclo-tunnel` come from the same directory.
-
-To use another build, for example for a different libc, set an override:
-
-```toml
-[services]
-client_binary = "/path/to/enclo-container-client" # relative to this profile
-```
-
-Helpers are then taken from beside that file. `[services.secrets] client_binary`
-is accepted as an older spelling; set only one. Startup checks that the uploaded
-client runs on the target. Without a client, secrets still reach `enclo session`
+build for it, and startup fails naming the target's architecture and the
+directories searched when none is installed. `enclo-web` and `enclo-tunnel` come
+from the same directory as the chosen client. The build is not configurable in
+the profile. Startup checks that the uploaded client runs on the target. Without a client, secrets still reach `enclo session`
 shells through `ENCLO_SECRETS_SOCKET`.
 
 Startup validates the policy and CA, starts the host service, and establishes SSH
