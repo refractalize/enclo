@@ -98,8 +98,8 @@ targets are unaffected. The aim is to remove complexity, not add it.
 - `host restart`/`recreate` stop and restore at most one connection per target.
   (They still handle a list: one container can have connections for different
   remote users, and forward-only connections that don't claim it.)
-- A leading `--connection NAME` is still accepted and ignored, so existing AWS
-  `credential_process` lines keep working.
+- `--connection NAME` fails with an error saying to remove it, including in
+  existing AWS `credential_process` lines.
 
 ## Order
 

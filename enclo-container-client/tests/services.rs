@@ -296,8 +296,10 @@ fn installed_client_discovers_replaces_and_withdraws_settings() {
     // A replacing connection's settings take over.
     assert!(install(home.path(), "other", b.path()).status.success());
     assert!(env(&[], &[]).contains("fixture-other"));
-    // Old selectors, and services inherited by an older shell, are ignored.
-    assert!(env(&["--connection", "work"], &[]).contains("fixture-other"));
+    // Old selectors are refused; services inherited by an older shell are ignored.
+    for selector in [&["--connection", "work"][..], &["--connection=work"]] {
+        assert!(env(selector, &[]).contains("--connection is no longer supported"));
+    }
     assert!(env(
         &[],
         &[
@@ -352,15 +354,7 @@ fn component_commands_use_the_selected_generation_and_preserve_arguments() {
         .status
         .success());
     let run = command(home.path())
-        .args([
-            "--connection",
-            "work",
-            "example",
-            "two words",
-            "--",
-            "-x",
-            "",
-        ])
+        .args(["example", "two words", "--", "-x", ""])
         .output()
         .unwrap();
     assert!(
@@ -369,15 +363,12 @@ fn component_commands_use_the_selected_generation_and_preserve_arguments() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(run.stdout, b"<two words>\n<-->\n<-x>\n<>\n");
-    let help = command(home.path())
-        .args(["--connection=work", "--help"])
-        .output()
-        .unwrap();
+    let help = command(home.path()).arg("--help").output().unwrap();
     assert!(String::from_utf8(help.stdout)
         .unwrap()
         .contains("Available commands: example"));
     let unavailable = command(home.path())
-        .args(["--connection", "work", "get", "TOKEN"])
+        .args(["get", "TOKEN"])
         .output()
         .unwrap();
     assert!(!unavailable.status.success());

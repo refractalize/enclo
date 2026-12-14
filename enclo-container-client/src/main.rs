@@ -163,19 +163,12 @@ async fn main() -> anyhow::Result<()> {
         )
     } else {
         let mut words = &argv[1..];
-        // A target has one connection's services. Configuration written for
-        // earlier versions, such as AWS credential_process lines, may still
-        // select one first; the selector is accepted and ignored.
-        match words.first().and_then(|v| v.to_str()) {
-            Some("--connection") if words.len() >= 2 => words = &words[2..],
-            Some(option) if option.starts_with("--connection=") => words = &words[1..],
-            _ => {}
-        }
-        let argv: Vec<_> = std::iter::once(argv[0].clone())
-            .chain(words.iter().cloned())
-            .collect();
-        let mut words = &argv[1..];
         let name = words.first().and_then(|v| v.to_str()).unwrap_or("--help");
+        anyhow::ensure!(
+            name != "--connection" && !name.starts_with("--connection="),
+            "--connection is no longer supported: a target has one active connection, \
+             which the client uses automatically; remove the option"
+        );
         match name {
             "service-install" | "service-remove" | "service-hold" => {
                 return manage_install(Cli::parse_from(&argv).command)

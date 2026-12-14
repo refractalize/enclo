@@ -60,12 +60,7 @@ fn aws_uses_selected_connection_and_emits_only_credentials() {
         (false, "could not be retrieved"),
     ] {
         let result = command()
-            .args([
-                "--connection",
-                "work",
-                "aws-credentials",
-                "team/dev &admin=no",
-            ])
+            .args(["aws-credentials", "team/dev &admin=no"])
             .output()
             .unwrap();
         assert_eq!(

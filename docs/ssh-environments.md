@@ -495,8 +495,8 @@ runs unchanged, with a warning.
 `GITHUB_TOKEN` or `hosts.yml`), it is given a placeholder token for the proxy's
 GitHub rule to replace.
 
-The client uses the active connection automatically; a leading
-`--connection NAME` from older configuration is accepted and ignored.
+The client uses the active connection automatically. The `--connection NAME`
+option of older versions is refused; remove it from existing configuration.
 
 Stopping services withdraws their settings but leaves the installed client.
 Updates are atomic, and installation refuses to overwrite an unmanaged existing

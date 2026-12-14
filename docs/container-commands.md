@@ -4,7 +4,7 @@ Inside the container, the `enclo` binary is the `enclo-container-client`. It pro
 
 Starting services for a connection that uses the target client (secrets, web publishing, tunnels, agent skills or shims) installs it at `~/.local/bin/enclo` on the SSH target. The client is the installed build matching the target's architecture (from `uname -m` on the target).
 
-Only one connection can be active on a target user at a time (see [One connection per target](ssh-environments.md#one-connection-per-target)), and the client uses its settings automatically, also in shells opened by a connection it replaced. A leading `--connection NAME`, used by older versions to choose between connections, is accepted and ignored, so existing configuration such as AWS `credential_process` lines keeps working.
+Only one connection can be active on a target user at a time (see [One connection per target](ssh-environments.md#one-connection-per-target)), and the client uses its settings automatically, also in shells opened by a connection it replaced. The `--connection NAME` option of older versions is no longer accepted; remove it from existing configuration such as AWS `credential_process` lines.
 
 Commands that accept `--socket` use `ENCLO_SECRETS_SOCKET` by default, falling back to `/run/enclo/secrets/secrets.sock`.
 
