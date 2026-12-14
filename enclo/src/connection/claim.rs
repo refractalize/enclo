@@ -48,9 +48,10 @@ fn parse_identity(config: &str) -> Result<String> {
 }
 
 /// Refuse to start when another supervisor on this computer already serves
-/// the same target. Supervisors that don't answer quickly are left to the
-/// target's lock.
-pub async fn check_local(runtime: &Runtime, identity: &str) -> Result<()> {
+/// the same target, or with `replace` stop it through its normal stop path
+/// (its sessions keep running). Supervisors that don't answer quickly are left
+/// to the target's lock.
+pub async fn check_local(runtime: &Runtime, identity: &str, replace: bool) -> Result<()> {
     let Some(connections) = runtime.dir.parent() else {
         return Ok(());
     };
@@ -62,17 +63,29 @@ pub async fn check_local(runtime: &Runtime, identity: &str) -> Result<()> {
         if path == runtime.dir {
             continue;
         }
-        let Some(status) = status(&path.join("supervisor.sock")).await else {
+        let socket = path.join("supervisor.sock");
+        let Some(status) = request(&socket, "status", Duration::from_secs(3)).await else {
             continue;
         };
         if status["supervisor_running"] == true
             && status["claims_target"] == true
             && status["target_identity"].as_str() == Some(identity)
         {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if replace {
+                eprintln!("Stopping connection {name}, which serves the same target");
+                ensure!(
+                    request(&socket, "stop", Duration::from_secs(120))
+                        .await
+                        .is_some_and(|s| s["supervisor_running"] == false),
+                    "could not stop connection `{name}`, which serves the same target"
+                );
+                continue;
+            }
             bail!(
                 "{}",
                 in_use(
-                    &entry.file_name().to_string_lossy(),
+                    &name,
                     "this computer",
                     None,
                     status["target"].as_str().unwrap_or(identity),
@@ -83,10 +96,10 @@ pub async fn check_local(runtime: &Runtime, identity: &str) -> Result<()> {
     Ok(())
 }
 
-async fn status(socket: &Path) -> Option<serde_json::Value> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+async fn request(socket: &Path, operation: &str, timeout: Duration) -> Option<serde_json::Value> {
+    tokio::time::timeout(timeout, async {
         let mut stream = UnixStream::connect(socket).await.ok()?;
-        stream.write_all(b"status").await.ok()?;
+        stream.write_all(operation.as_bytes()).await.ok()?;
         stream.shutdown().await.ok()?;
         let mut bytes = Vec::new();
         (&mut stream)
@@ -117,8 +130,14 @@ fn in_use(connection: &str, computer: &str, started: Option<u64>, target: &str) 
         .unwrap_or_default();
     format!(
         "{target} is in use by connection `{connection}` from {computer}{since}; \
-         only one connection can be active on a target; stop that connection first"
+         {IN_USE}; stop that connection first or use --replace"
     )
+}
+
+/// Part of every refusal, so the command line can offer to replace the owner.
+const IN_USE: &str = "only one connection can be active on a target";
+pub fn is_in_use(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(IN_USE)
 }
 
 fn age(seconds: u64) -> String {
@@ -152,6 +171,8 @@ fn computer() -> String {
 pub struct Holder {
     child: Child,
     stdin: Option<tokio::process::ChildStdin>,
+    /// Set when the remote holder reports that another connection replaced us.
+    replaced: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Holder {
@@ -160,15 +181,17 @@ impl Holder {
         target: &str,
         client: &str,
         connection: &str,
+        replace: bool,
     ) -> Result<Self> {
         let start = format!("{:016x}", rand_core::OsRng.next_u64());
         let mut cmd = runtime.session_command();
         cmd.arg(target).arg(format!(
-            "exec {} service-hold {} {} {}",
+            "exec {} service-hold {} {} {}{}",
             quote(client),
             quote(connection),
             quote(&computer()),
-            quote(&start)
+            quote(&start),
+            if replace { " --replace" } else { "" }
         ));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -177,10 +200,30 @@ impl Holder {
         let stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(30), stdout.read_line(&mut line)).await;
+        // Replacing waits for the old owner to leave, which takes longer.
+        let read = tokio::time::timeout(Duration::from_secs(60), stdout.read_line(&mut line)).await;
         let reply: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
         match reply.as_ref().and_then(|r| r["status"].as_str()) {
-            Some("held") => Ok(Self { child, stdin }),
+            Some("held") => {
+                let replaced = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let report = replaced.clone();
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    while matches!(stdout.read_line(&mut line).await, Ok(n) if n > 0) {
+                        if let Ok(reply) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                            if reply["status"] == "replaced" {
+                                *report.lock().unwrap() = Some(replaced_by(&reply["by"]));
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+                Ok(Self {
+                    child,
+                    stdin,
+                    replaced,
+                })
+            }
             Some("busy") => {
                 let owner = &reply.as_ref().unwrap()["owner"];
                 bail!(
@@ -208,6 +251,21 @@ impl Holder {
         }
     }
 
+    /// Why the claim ended, once it has: replaced by another connection, or lost
+    /// with the transport.
+    pub fn ended(&mut self) -> Option<String> {
+        if !matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return None;
+        }
+        // The replacement notice precedes the holder's exit on the same pipe.
+        for _ in 0..20 {
+            if let Some(reason) = self.replaced.lock().unwrap().clone() {
+                return Some(reason);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Some("the claim on the target ended; reload to reconnect".into())
+    }
     /// Resolves when the remote claim ends without being released.
     pub async fn lost(&mut self) -> ExitStatus {
         self.child
@@ -229,6 +287,14 @@ impl Holder {
     }
 }
 
+fn replaced_by(by: &serde_json::Value) -> String {
+    format!(
+        "replaced by connection `{}` from {}; start this connection with --replace to take the target back",
+        by["connection"].as_str().unwrap_or("unknown"),
+        by["computer"].as_str().unwrap_or("an unknown computer"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +311,13 @@ mod tests {
     fn refusal_names_the_owner_and_its_age() {
         let message = in_use("work", "laptop", Some(0), "dev");
         assert!(message.starts_with("dev is in use by connection `work` from laptop, started "));
-        assert!(message.contains("stop that connection first"));
+        assert!(message.contains("stop that connection first or use --replace"));
+        assert!(is_in_use(&anyhow::anyhow!("{message}").context("start")));
+        assert!(!is_in_use(&anyhow::anyhow!("SSH target is not accessible")));
+        assert_eq!(
+            replaced_by(&serde_json::json!({"connection": "b", "computer": "desk"})),
+            "replaced by connection `b` from desk; start this connection with --replace to take the target back"
+        );
         assert_eq!(age(59), "59s");
         assert_eq!(age(3 * 3600 + 120), "3h 2m");
         assert_eq!(age(2 * 86400 + 3600), "2d 1h");

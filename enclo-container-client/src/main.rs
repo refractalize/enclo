@@ -56,6 +56,9 @@ enum Command {
         name: String,
         computer: String,
         start: String,
+        /// Take the target over from its current owner.
+        #[arg(long)]
+        replace: bool,
     },
     /// Prepare a provider to authenticate through the host proxy
     Auth {
@@ -312,7 +315,8 @@ fn manage_install(command: Command) -> anyhow::Result<()> {
             name,
             computer,
             start,
-        } => services::hold(&name, &computer, &start),
+            replace,
+        } => services::hold(&name, &computer, &start, replace),
         _ => anyhow::bail!("unknown installation operation"),
     }
 }

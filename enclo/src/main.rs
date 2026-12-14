@@ -81,6 +81,9 @@ enum Command {
         /// Starting directory inside the target; overrides session.workdir in the profile
         #[arg(long)]
         workdir: Option<String>,
+        /// Take the target over from another connection that serves it
+        #[arg(long)]
+        replace: bool,
         /// Remote command and literal arguments; omit for an interactive shell
         #[arg(last = true)]
         cmd: Vec<String>,
@@ -193,6 +196,9 @@ enum ConnectionAction {
         name: Option<String>,
         #[arg(long, default_value = "600")]
         timeout_secs: std::num::NonZeroU64,
+        /// Take the target over from another connection that serves it
+        #[arg(long)]
+        replace: bool,
     },
     /// Replace the services supervisor with the current executable
     Restart {
@@ -203,7 +209,12 @@ enum ConnectionAction {
     /// List all running connection supervisors
     List,
     /// Run the services supervisor in the foreground
-    Run(ConnectionName),
+    Run {
+        name: Option<String>,
+        /// Take the target over from another connection that serves it
+        #[arg(long)]
+        replace: bool,
+    },
     Status(ConnectionName),
     Stop(ConnectionName),
     /// Validate and apply the profile, reconnecting the services transport
@@ -242,6 +253,34 @@ fn config_dir() -> PathBuf {
         .get()
         .cloned()
         .unwrap_or_else(|| enclo::profiles::config_dir(None))
+}
+
+/// Run `attempt`; when another connection owns the target, offer to replace it
+/// in an interactive terminal.
+async fn offer_replace<T, F, Fut>(replace: bool, mut attempt: F) -> Result<T>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    use std::io::IsTerminal;
+    match attempt(replace).await {
+        Err(error)
+            if !replace
+                && enclo::connection::is_in_use(&error)
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal() =>
+        {
+            eprint!("{error:#}\nReplace it? [y/N] ");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
+                attempt(true).await
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
 }
 
 #[tokio::main]
@@ -505,12 +544,15 @@ async fn main() -> Result<()> {
             action,
         } => {
             anyhow::ensure!(
-                startup_fd.is_none() || matches!(action, ConnectionAction::Run(_)),
+                startup_fd.is_none() || matches!(action, ConnectionAction::Run { .. }),
                 "internal startup FD applies only to connections run"
             );
-            if let ConnectionAction::Start { name, timeout_secs }
+            if let ConnectionAction::Start {
+                name, timeout_secs, ..
+            }
             | ConnectionAction::Restart { name, timeout_secs } = &action
             {
+                let replace = matches!(action, ConnectionAction::Start { replace: true, .. });
                 let path = enclo::profiles::connection(
                     &config_dir(),
                     name.as_deref(),
@@ -527,13 +569,17 @@ async fn main() -> Result<()> {
                     )
                     .await?
                 } else {
-                    enclo::connection::supervisor::start(
-                        &path,
-                        runtime_dir.as_deref(),
-                        &config_dir(),
-                        cli.state_dir.as_deref(),
-                        timeout,
-                    )
+                    let config_root = config_dir();
+                    offer_replace(replace, |replace| {
+                        enclo::connection::supervisor::start(
+                            &path,
+                            runtime_dir.as_deref(),
+                            &config_root,
+                            cli.state_dir.as_deref(),
+                            timeout,
+                            replace,
+                        )
+                    })
                     .await?
                 };
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -561,11 +607,18 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&statuses)?);
                 return Ok(());
             }
+            let mut replace = false;
             let (operation, selected) = match action {
                 ConnectionAction::List
                 | ConnectionAction::Start { .. }
                 | ConnectionAction::Restart { .. } => unreachable!(),
-                ConnectionAction::Run(selected) => ("run", selected),
+                ConnectionAction::Run {
+                    name,
+                    replace: run_replace,
+                } => {
+                    replace = run_replace;
+                    ("run", ConnectionName { name })
+                }
                 ConnectionAction::Status(selected) => ("status", selected),
                 ConnectionAction::Stop(selected) => ("stop", selected),
                 ConnectionAction::Reload(selected) => ("reload", selected),
@@ -582,6 +635,7 @@ async fn main() -> Result<()> {
                     &config_dir(),
                     cli.state_dir.as_deref(),
                     startup_fd,
+                    replace,
                 )
                 .await
             } else {
@@ -673,18 +727,23 @@ async fn main() -> Result<()> {
             profile,
             runtime_dir,
             workdir,
+            replace,
             cmd,
         } => {
             let profile =
                 enclo::profiles::connection(&config_dir(), name.as_deref(), profile.as_deref())?;
-            let code = enclo::connection::shell(
-                &profile,
-                runtime_dir.as_deref(),
-                &config_dir(),
-                cli.state_dir.as_deref(),
-                workdir,
-                cmd,
-            )
+            let config_root = config_dir();
+            let code = offer_replace(replace, |replace| {
+                enclo::connection::shell(
+                    &profile,
+                    runtime_dir.as_deref(),
+                    &config_root,
+                    cli.state_dir.as_deref(),
+                    workdir.clone(),
+                    cmd.clone(),
+                    replace,
+                )
+            })
             .await?;
             std::process::exit(code);
         }
@@ -736,6 +795,36 @@ mod cli_tests {
     }
 
     #[test]
+    fn replace_flags_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["enclo", "connections", "start", "work", "--replace"])
+                .unwrap()
+                .command,
+            Command::Connections {
+                action: ConnectionAction::Start { replace: true, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["enclo", "connections", "run", "work", "--replace"])
+                .unwrap()
+                .command,
+            Command::Connections {
+                action: ConnectionAction::Run { replace: true, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["enclo", "session", "work", "--replace", "--", "true"])
+                .unwrap()
+                .command,
+            Command::Session { replace: true, .. }
+        ));
+        assert!(
+            Cli::try_parse_from(["enclo", "connections", "stop", "work", "--replace"]).is_err()
+        );
+    }
+    #[test]
     fn named_connections_and_global_discovery_parse() {
         let retired = Cli::try_parse_from(["enclo", "services", "list"])
             .err()
@@ -743,7 +832,7 @@ mod cli_tests {
         assert_eq!(retired.kind(), clap::error::ErrorKind::InvalidSubcommand);
         assert!(
             matches!(Cli::try_parse_from(["enclo", "connections", "run", "work"]).unwrap().command,
-            Command::Connections { action: ConnectionAction::Run(ConnectionName { name: Some(name) }), .. } if name == "work")
+            Command::Connections { action: ConnectionAction::Run { name: Some(name), replace: false }, .. } if name == "work")
         );
         assert!(
             matches!(Cli::try_parse_from(["enclo", "session", "work", "--", "echo", "arg"]).unwrap().command,
@@ -786,7 +875,7 @@ mod cli_tests {
             assert!(matches!(
                 Cli::try_parse_from(args).unwrap().command,
                 Command::Connections {
-                    action: ConnectionAction::Run(_),
+                    action: ConnectionAction::Run { .. },
                     ..
                 }
             ));

@@ -365,7 +365,11 @@ pub fn remove(name: &str, generation: &Path) -> Result<()> {
 /// `{"status":"held"}`, or `{"status":"busy","owner":...}` with the current
 /// owner's record (exit status 3). The kernel releases the lock however this
 /// process ends, so a dead connection never keeps the target.
-pub fn hold(name: &str, computer: &str, start: &str) -> Result<()> {
+///
+/// With `replace`, a busy target is taken over: the owner is asked to leave
+/// through an eviction marker, and is forced out if it doesn't. A holder that
+/// finds itself evicted prints `{"status":"replaced","by":...}` and exits.
+pub fn hold(name: &str, computer: &str, start: &str, replace: bool) -> Result<()> {
     ensure!(name_ok(name), "invalid connection name");
     ensure!(
         !computer.is_empty() && computer.len() <= 255 && computer.chars().all(|c| !c.is_control()),
@@ -394,41 +398,79 @@ pub fn hold(name: &str, computer: &str, start: &str) -> Result<()> {
         "the target ownership lock must be a private file owned by you"
     );
     let record = root.join(OWNER_RECORD);
+    let marker = root.join(EVICTION_MARKER);
     let mut out = std::io::stdout().lock();
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        ensure!(
-            error.kind() == std::io::ErrorKind::WouldBlock,
-            "lock the target: {error}"
-        );
+    if !try_lock(&lock)? {
         // Only a message: the lock, not this record, decides ownership.
-        let owner = read_owner(&record).unwrap_or(serde_json::Value::Null);
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({"status": "busy", "owner": owner})
-        )?;
-        out.flush()?;
-        std::process::exit(3);
+        let owner = read_private_json(&record);
+        if !replace {
+            let owner = owner.unwrap_or(serde_json::Value::Null);
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"status": "busy", "owner": owner})
+            )?;
+            out.flush()?;
+            std::process::exit(3);
+        }
+        let owner = owner.context("the target is locked, but its owner left no record")?;
+        evict(&lock, &marker, &owner, name, computer)?;
+        withdraw(&owner);
     }
+    let _ = fs::remove_file(&marker);
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    // The SSH session this holder runs in, forced out if this connection is
+    // replaced while its network is gone. Recorded only when it is sshd.
+    let session = Some(std::os::unix::process::parent_id()).filter(|&pid| is_sshd(pid));
+    let generation = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.to_path_buf()));
     let owner = serde_json::json!({
         "connection": name,
         "computer": computer,
         "start": start,
         "started": started,
+        "pid": std::process::id(),
+        "session": session,
+        "session_started": session.and_then(process_start),
+        "generation": generation,
     });
     atomic(&record, &serde_json::to_vec(&owner)?, 0o600)?;
     writeln!(out, "{}", serde_json::json!({"status": "held"}))?;
     out.flush()?;
-    drop(out);
-    let mut stdin = std::io::stdin().lock();
-    let mut buf = [0u8; 256];
-    while matches!(std::io::Read::read(&mut stdin, &mut buf), Ok(n) if n > 0) {}
+    loop {
+        let mut poll = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        if ready > 0 {
+            let mut buf = [0u8; 256];
+            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        } else if ready < 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            break;
+        }
+        if let Some(evicted) = read_private_json(&marker).filter(|m| m["start"] == start) {
+            // The new owner takes over the record; tell our host who replaced us.
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"status": "replaced", "by": evicted["by"]})
+            )?;
+            out.flush()?;
+            return Ok(());
+        }
+    }
     // Withdraw the record only if it is still ours.
-    if read_owner(&record).is_some_and(|o| o["start"] == start) {
+    if read_private_json(&record).is_some_and(|o| o["start"] == start) {
         let _ = fs::remove_file(&record);
     }
     drop(lock);
@@ -436,7 +478,121 @@ pub fn hold(name: &str, computer: &str, start: &str) -> Result<()> {
 }
 const OWNER_LOCK: &str = "owner.lock";
 const OWNER_RECORD: &str = "owner.json";
-fn read_owner(path: &Path) -> Option<serde_json::Value> {
+const EVICTION_MARKER: &str = "evicted.json";
+fn try_lock(lock: &File) -> Result<bool> {
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    ensure!(
+        error.kind() == std::io::ErrorKind::WouldBlock,
+        "lock the target: {error}"
+    );
+    Ok(false)
+}
+fn wait_until(
+    timeout: std::time::Duration,
+    mut done: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if done()? {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+/// Take the lock from its current owner. The owner's holder notices the marker
+/// within a second and its connection tears itself down; a holder that doesn't
+/// (a hung process, or a connection whose network is gone) is killed, along
+/// with its SSH session, so its forwards don't block ours.
+fn evict(
+    lock: &File,
+    marker: &Path,
+    owner: &serde_json::Value,
+    name: &str,
+    computer: &str,
+) -> Result<()> {
+    let by = serde_json::json!({"connection": name, "computer": computer});
+    atomic(
+        marker,
+        &serde_json::to_vec(&serde_json::json!({"start": owner["start"], "by": by}))?,
+        0o600,
+    )?;
+    let start = owner["start"].as_str().unwrap_or_default();
+    if !wait_until(std::time::Duration::from_secs(5), || try_lock(lock))? {
+        if let Some(pid) = owner["pid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
+            if is_holder(pid, start) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        ensure!(
+            wait_until(std::time::Duration::from_secs(3), || try_lock(lock))?,
+            "the current owner of the target did not release it"
+        );
+    }
+    // The old connection's forwards (such as the proxy port) must be gone
+    // before ours are added. Its own host normally closes it; force it after a grace period.
+    let session = owner["session"]
+        .as_i64()
+        .and_then(|p| i32::try_from(p).ok());
+    let started = owner["session_started"].as_u64();
+    if let (Some(session), Some(started)) = (session, started) {
+        let alive = || process_start(session as u32) == Some(started) && is_sshd(session as u32);
+        if !wait_until(std::time::Duration::from_secs(10), || Ok(!alive()))? {
+            unsafe { libc::kill(session, libc::SIGTERM) };
+            if !wait_until(std::time::Duration::from_secs(3), || Ok(!alive()))? {
+                unsafe { libc::kill(session, libc::SIGKILL) };
+            }
+        }
+    }
+    Ok(())
+}
+/// Withdraw the replaced connection's published settings and service directory,
+/// if its own host didn't.
+fn withdraw(owner: &serde_json::Value) {
+    let (Some(connection), Some(generation)) =
+        (owner["connection"].as_str(), owner["generation"].as_str())
+    else {
+        return;
+    };
+    let generation = Path::new(generation);
+    if let Err(error) = remove(connection, generation) {
+        eprintln!(
+            "enclo: could not withdraw settings of replaced connection {connection}: {error:#}"
+        );
+    }
+    let name = generation.to_string_lossy();
+    if name.starts_with("/tmp/enclo-svc.")
+        && generation.parent() == Some(Path::new("/tmp"))
+        && trusted_generation(generation)
+    {
+        let _ = fs::remove_dir_all(generation);
+    }
+}
+/// Whether `pid` is a `service-hold` for this start id: our own process, which
+/// we may kill. Only checkable through /proc; elsewhere nothing is killed.
+fn is_holder(pid: i32, start: &str) -> bool {
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+    args.contains(&&b"service-hold"[..]) && args.contains(&start.as_bytes())
+}
+fn is_sshd(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.starts_with("sshd"))
+}
+/// A process's start time (clock ticks since boot), to recognize it again
+/// without trusting a recycled PID. Linux only.
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+fn read_private_json(path: &Path) -> Option<serde_json::Value> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)

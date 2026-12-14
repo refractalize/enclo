@@ -20,6 +20,7 @@ pub async fn start(
     config_root: &Path,
     state_root: Option<&Path>,
     timeout: Duration,
+    replace: bool,
 ) -> Result<serde_json::Value> {
     let path = crate::connection_runtime::profile_path(path).with_context(|| {
         format!(
@@ -65,6 +66,7 @@ pub async fn start(
         )
         .arg("--startup-fd")
         .arg(fd.to_string())
+        .args(replace.then_some("--replace"))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -132,6 +134,7 @@ pub async fn run_with_startup(
     config_root: &Path,
     state_root: Option<&Path>,
     fd: Option<i32>,
+    replace: bool,
 ) -> Result<()> {
     let mut startup = match fd {
         Some(fd) => {
@@ -149,7 +152,7 @@ pub async fn run_with_startup(
         }
         None => None,
     };
-    let result = run_inner(path, root, config_root, state_root, &mut startup).await;
+    let result = run_inner(path, root, config_root, state_root, &mut startup, replace).await;
     if let (Some(mut stream), Err(error)) = (startup.take(), &result) {
         let reply = Reply {
             status: None,

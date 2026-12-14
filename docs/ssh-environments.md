@@ -672,6 +672,30 @@ Connections that only forward ports, without the target client, don't claim the
 target and can run alongside the owner. Stopping the owner releases the target
 for the next connection.
 
+### Replacing the owner
+
+`enclo connections start NAME --replace` (also `connections run --replace` and
+`enclo session NAME --replace`) takes the target over. Without `--replace`, an
+interactive terminal asks `Replace it? [y/N]` instead of failing.
+
+- If the owner runs on this computer, in the same runtime directory, its
+  supervisor is stopped through the normal stop path first.
+- Otherwise the new connection writes an eviction marker on the target. The
+  owner's `service-hold` notices it within a second, tells its supervisor who
+  replaced it, and exits; that supervisor then stops its services and reports
+  ``replaced by connection `NAME` from COMPUTER`` as its last error, instead of
+  reconnecting. If the owner doesn't leave within five seconds (a hung process, or
+  a connection whose network is gone), its holder is killed. The owner's SSH
+  session is then given ten seconds to close and is terminated otherwise, so its
+  forwards (such as the proxy port) don't block the new ones, and its published
+  settings and service directory are withdrawn. Killing is only done on Linux
+  targets, after checking through `/proc` that the processes are the recorded
+  holder and its sshd session.
+
+Replacing never closes sessions. Shells and programs started under the replaced
+connection keep its old environment; restart them to use the new connection,
+which also means the new connection's secrets policy applies to them.
+
 ## Three lifetimes
 
 1. **Machine:** an enclo-managed container, or an existing SSH machine whose

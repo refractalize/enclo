@@ -1215,3 +1215,130 @@ fn only_one_connection_can_claim_a_target() {
     assert!(connections("b", "stop", &other_runtime).status.success());
     assert!(connections("c", "stop", &f.root).status.success());
 }
+
+#[test]
+#[ignore = "requires temporary sshd and local sockets"]
+fn replace_takes_a_target_over_without_closing_sessions() {
+    let mut f = Fixture::new();
+    f.start_sshd();
+    let other_runtime = f.root.join("other-runtime");
+    fs::create_dir(&other_runtime).unwrap();
+    fs::set_permissions(&other_runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            f.root.join(format!("{name}.toml")),
+            "[target]\nssh='fixture'\nconfig='ssh_config'\n[services.tunnel]\nenabled=true\n",
+        )
+        .unwrap();
+    }
+    let enclo = |name: &str, args: &[&str], runtime: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        cmd.env("ENCLO_LOG_TARGET", "file")
+            .args(&args[..1])
+            .args(if args[0] == "connections" {
+                &args[1..2]
+            } else {
+                &[][..]
+            })
+            .arg("--profile")
+            .arg(f.root.join(format!("{name}.toml")))
+            .arg("--runtime-dir")
+            .arg(runtime)
+            .args(if args[0] == "connections" {
+                &args[2..]
+            } else {
+                &args[1..]
+            })
+            .stdin(Stdio::null());
+        cmd
+    };
+    struct Stop(Vec<Command>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            for cmd in &mut self.0 {
+                let _ = cmd.output();
+            }
+        }
+    }
+    let _stop = Stop(vec![
+        enclo("a", &["connections", "stop"], &f.root),
+        enclo("b", &["connections", "stop"], &f.root),
+        enclo("b", &["connections", "stop"], &other_runtime),
+    ]);
+    let run = |mut cmd: Command| cmd.output().unwrap();
+    let stderr =
+        |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    let status = |name: &str, runtime: &std::path::Path| -> serde_json::Value {
+        serde_json::from_slice(&run(enclo(name, &["connections", "status"], runtime)).stdout)
+            .unwrap()
+    };
+    let owner = f.root.join("remote-home/.local/state/enclo/owner.json");
+    let owned_by = || -> String {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&owner).unwrap()).unwrap()
+            ["connection"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let a = run(enclo("a", &["connections", "start"], &f.root));
+    assert!(a.status.success(), "{}", stderr(&a));
+    // A session of the replaced connection outlives the takeover.
+    let mut session = enclo("a", &["session", "--", "sleep", "30"], &f.root)
+        .spawn()
+        .unwrap();
+    wait_for(|| {
+        let mut list = Command::new(env!("CARGO_BIN_EXE_enclo"));
+        list.env("ENCLO_LOG_TARGET", "file")
+            .args(["sessions", "--profile"])
+            .arg(f.root.join("a.toml"))
+            .arg("--runtime-dir")
+            .arg(&f.root)
+            .arg("list");
+        serde_json::from_slice::<Vec<serde_json::Value>>(&list.output().unwrap().stdout)
+            .is_ok_and(|sessions| !sessions.is_empty())
+    });
+
+    // On this computer, the owner's supervisor is stopped the normal way.
+    let refused = run(enclo("b", &["connections", "start"], &f.root));
+    assert!(
+        stderr(&refused).contains("or use --replace"),
+        "{}",
+        stderr(&refused)
+    );
+    let b = run(enclo("b", &["connections", "start", "--replace"], &f.root));
+    assert!(b.status.success(), "{}", stderr(&b));
+    assert_eq!(status("a", &f.root)["supervisor_running"], false);
+    assert_eq!(owned_by(), "b");
+    assert!(session.try_wait().unwrap().is_none(), "session was closed");
+
+    // From elsewhere, the owner is evicted and reports who replaced it.
+    let b2 = run(enclo(
+        "b",
+        &["connections", "start", "--replace"],
+        &other_runtime,
+    ));
+    assert!(b2.status.success(), "{}", stderr(&b2));
+    assert_eq!(owned_by(), "b");
+    wait_for(|| {
+        status("b", &f.root)["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("replaced by connection `b` from "))
+    });
+    let evicted = status("b", &f.root);
+    assert_eq!(evicted["supervisor_running"], true);
+    assert_eq!(evicted["transport_ready"], false);
+
+    // A session can take the target back.
+    let back = run(enclo("a", &["session", "--replace", "--", "true"], &f.root));
+    assert!(back.status.success(), "{}", stderr(&back));
+    assert_eq!(owned_by(), "a");
+    wait_for(|| {
+        status("b", &other_runtime)["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("replaced by connection `a` from "))
+    });
+    assert!(session.try_wait().unwrap().is_none(), "session was closed");
+    let _ = session.kill();
+    let _ = session.wait();
+}

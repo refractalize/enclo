@@ -103,7 +103,7 @@ async fn request_timeout(
     timeout: Duration,
 ) -> Result<serde_json::Value> {
     ensure!(
-        ["status", "stop", "reload"].contains(&operation),
+        ["status", "stop", "reload", "replace"].contains(&operation),
         "unknown supervisor operation"
     );
     let runtime = Runtime::resolve(path, root)?;
@@ -241,7 +241,7 @@ pub async fn run(
     config_root: &Path,
     state_root: Option<&Path>,
 ) -> Result<()> {
-    run_with_startup(path, root, config_root, state_root, None).await
+    run_with_startup(path, root, config_root, state_root, None, false).await
 }
 
 async fn run_inner(
@@ -250,6 +250,7 @@ async fn run_inner(
     config_root: &Path,
     state_root: Option<&Path>,
     startup: &mut Option<UnixStream>,
+    replace: bool,
 ) -> Result<()> {
     let runtime = Runtime::resolve(path, root)?;
     let path = crate::connection_runtime::profile_path(path)?;
@@ -284,6 +285,7 @@ async fn run_inner(
         desktop: None,
         identity: None,
         claim: None,
+        replace,
     };
     let started = tokio::select! { result = services.ensure_ready() => result, result = &mut signal => result.and_then(|_| Err(anyhow::anyhow!("connection startup interrupted"))) };
     if let Err(error) = started {
@@ -331,6 +333,11 @@ async fn run_inner(
                         Err(error) => break Err(error),
                     }
                 }
+                if let Some(reason) = services.claim.as_mut().and_then(claim::Holder::ended) {
+                    tracing::warn!(connection = %path.display(), %reason, "claim on the target ended");
+                    last_error = Some(reason);
+                    if let Err(error) = services.stop().await { break Err(error); }
+                }
                 if let Some(child) = services.child.as_mut() {
                     match child.try_wait() {
                         Ok(Some(status)) => {
@@ -348,7 +355,8 @@ async fn run_inner(
                 if !matches!(tokio::time::timeout(Duration::from_secs(1), (&mut stream).take(32).read_to_end(&mut bytes)).await, Ok(Ok(_))) { continue; }
                 match bytes.as_slice() {
                     b"status" => { let _ = send(&mut stream, snapshot(&path, &services, &last_error)).await; }
-                    b"reload" => {
+                    b"reload" | b"replace" => {
+                        services.replace = bytes == b"replace";
                         let result = reload(&path, &mut services, config_root, root, state_root).await;
                         match &result {
                             Ok(()) => tracing::info!(connection = %path.display(), "services reloaded"),
@@ -384,6 +392,7 @@ pub async fn ensure_running(
     root: Option<&Path>,
     config_root: &Path,
     state_root: Option<&Path>,
+    replace: bool,
 ) -> Result<()> {
     let path = crate::connection_runtime::profile_path(path)
         .with_context(|| format!("resolve connection profile {}", path.display()))?;
@@ -413,7 +422,7 @@ pub async fn ensure_running(
     }
     let mut status = request_timeout(&path, root, "status", timeout).await?;
     if status["supervisor_running"] != true {
-        if let Err(error) = start(&path, root, config_root, state_root, timeout).await {
+        if let Err(error) = start(&path, root, config_root, state_root, timeout, replace).await {
             // A manually launched supervisor may have won the ownership race.
             status = request_timeout(&path, root, "status", timeout)
                 .await
@@ -452,7 +461,8 @@ pub async fn ensure_running(
         || resolved.is_err()
     {
         eprintln!("Reconnecting services for {}", path.display());
-        let status = request_timeout(&path, root, "reload", timeout).await?;
+        let operation = if replace { "replace" } else { "reload" };
+        let status = request_timeout(&path, root, operation, timeout).await?;
         ensure!(
             status["transport_ready"] == true,
             "services did not become ready after reconnecting"

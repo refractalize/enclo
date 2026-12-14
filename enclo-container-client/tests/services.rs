@@ -957,3 +957,59 @@ fn service_hold_claims_the_target_until_stdin_closes() {
         assert!(!output.status.success(), "{args:?}");
     }
 }
+#[test]
+fn service_hold_replace_evicts_the_owner_gracefully_or_by_force() {
+    use std::io::{BufRead, BufReader};
+    let home = tempfile::tempdir().unwrap();
+    let hold = |name: &str, start: &str, replace: bool| {
+        let mut cmd = command(home.path());
+        cmd.args(["service-hold", name, "laptop", start]);
+        if replace {
+            cmd.arg("--replace");
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let lines = |child: &mut std::process::Child| {
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap())
+    };
+    let record = || -> serde_json::Value {
+        serde_json::from_slice(
+            &fs::read(home.path().join(".local/state/enclo/owner.json")).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // The owner notices the eviction marker, reports who replaced it and exits.
+    let mut owner = hold("work", "aa01", false);
+    let mut owner_lines = lines(&mut owner);
+    assert_eq!(owner_lines.next().unwrap()["status"], "held");
+    let mut replacer = hold("personal", "bb02", true);
+    let mut replacer_lines = lines(&mut replacer);
+    assert_eq!(replacer_lines.next().unwrap()["status"], "held");
+    let notice = owner_lines.next().unwrap();
+    assert_eq!(notice["status"], "replaced");
+    assert_eq!(notice["by"]["connection"], "personal");
+    assert_eq!(notice["by"]["computer"], "laptop");
+    assert!(owner.wait().unwrap().success());
+    assert_eq!(record()["connection"], "personal");
+    assert!(!home.path().join(".local/state/enclo/evicted.json").exists());
+
+    // A holder that can't respond (stopped here) is killed after a grace period.
+    let pid = record()["pid"].as_i64().unwrap() as i32;
+    assert_eq!(pid as u32, replacer.id());
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    let started = std::time::Instant::now();
+    let mut forced = hold("work", "cc03", true);
+    assert_eq!(lines(&mut forced).next().unwrap()["status"], "held");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+    assert!(!replacer.wait().unwrap().success());
+    assert_eq!(record()["connection"], "work");
+    drop(forced.stdin.take());
+    assert!(forced.wait().unwrap().success());
+}

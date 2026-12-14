@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 mod claim;
+pub use claim::is_in_use;
 pub mod host_services;
 pub mod service_restart;
 pub mod supervisor;
@@ -409,6 +410,8 @@ pub struct SshServices {
     /// The resolved target, for connections that claim it.
     identity: Option<String>,
     claim: Option<claim::Holder>,
+    /// Take the target over on the next start; cleared once used.
+    replace: bool,
 }
 #[async_trait]
 impl Services for SshServices {
@@ -499,6 +502,7 @@ impl SshServices {
     async fn start(&mut self) -> Result<()> {
         // Caddy being unreachable must not block services that don't need it;
         // recovery keeps its journal and retries on a later start.
+        let replace = std::mem::take(&mut self.replace);
         web::recover(&self.runtime, &self.profile).await;
         self.retire_orphans().await?;
         // Connections that publish to the target claim it; refuse early when
@@ -506,7 +510,7 @@ impl SshServices {
         self.identity = None;
         if self.profile.services.client().is_some() {
             let identity = claim::identity(&self.profile).await?;
-            claim::check_local(&self.runtime, &identity).await?;
+            claim::check_local(&self.runtime, &identity, replace).await?;
             self.identity = Some(identity);
         }
         self.owns_socket = true;
@@ -587,6 +591,7 @@ impl SshServices {
                         &self.profile.target.ssh,
                         &client,
                         &connection,
+                        replace,
                     )
                     .await?,
                 );
@@ -836,6 +841,7 @@ fn environment(
             desktop: None,
             identity: None,
             claim: None,
+            replace: false,
         },
         SshSessions {
             profile: session_profile,
@@ -865,13 +871,14 @@ pub async fn shell(
     state_root: Option<&Path>,
     workdir: Option<String>,
     args: Vec<String>,
+    replace: bool,
 ) -> Result<i32> {
     ensure!(
         !workdir.as_ref().is_some_and(|dir| dir.contains('\0')),
         "working directory must not contain NUL"
     );
     ConnectionProfile::load(path)?;
-    supervisor::ensure_running(path, root, config_root, state_root).await?;
+    supervisor::ensure_running(path, root, config_root, state_root, replace).await?;
     let mut profile = ConnectionProfile::load(path)?;
     profile
         .resolve_host(config_root, root, state_root, false)

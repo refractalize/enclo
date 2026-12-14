@@ -84,7 +84,7 @@ pub async fn restart(
     if request(&path, root, "status").await?["supervisor_running"] == true {
         stop_and_wait(&path, root).await?;
     }
-    start(&path, root, config_root, state_root, timeout).await
+    start(&path, root, config_root, state_root, timeout, false).await
 }
 
 impl RunningServices {
@@ -169,6 +169,7 @@ impl RunningServices {
                 config_root,
                 state_root,
                 Duration::from_secs(600),
+                false,
             )
             .await
             {

@@ -18,6 +18,15 @@ The host CLI uses the SSH backend exclusively. Run `enclo --help` or a subcomman
 | `auth login codex` | Manage dedicated host credentials |
 | `status` | Read-only overview of running hosts, services, and sessions |
 
+## Taking over a target
+
+Only one connection that runs the target client can be active on a target (a
+machine plus remote user); see
+[One connection per target](ssh-environments.md#one-connection-per-target).
+`connections start`, `connections run` and `session` accept `--replace` to take
+the target over from the connection that owns it. Without `--replace`, an
+interactive terminal asks `Replace it? [y/N]` instead of failing.
+
 ## Aggregate status
 
 `enclo status` prints running hosts, service supervisors (including unhealthy ones),
