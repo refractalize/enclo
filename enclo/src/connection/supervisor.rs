@@ -434,7 +434,7 @@ pub async fn ensure_running(
             return Ok(());
         }
     }
-    ensure!(status["profile"].as_str() == path.to_str(), "connection name is already owned by another profile; use a different connection name or runtime directory");
+    ensure!(status["profile"].as_str().is_some_and(|running| crate::connection_runtime::same_profile(Path::new(running), &path)), "connection name is already owned by another profile; use a different connection name or runtime directory");
     let mut desired = ConnectionProfile::load(&path)?;
     if let Some(revision) = status["configured_revision"].as_str() {
         ensure!(

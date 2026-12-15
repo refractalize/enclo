@@ -23,6 +23,19 @@ pub fn profile_path(path: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
+/// Whether two resolved profile paths select the same profile file. Paths from
+/// [`profile_path`] keep a symlink's own name, so a symlinked profile and the
+/// file it points to (or two links to one file) differ as paths but are one
+/// profile.
+pub fn same_profile(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a == b
+        || match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+}
+
 pub fn directory(profile: &Path, root: Option<&Path>) -> Result<PathBuf> {
     let name = profile
         .file_stem()
@@ -164,6 +177,11 @@ mod tests {
             Path::new("/tmp/connections/work")
         );
         assert!(profile_path(&dir.join("missing.toml")).is_err());
+        // The link and its target are the same profile; another file is not.
+        assert!(same_profile(&path, &dir.join("work.toml##class.host")));
+        fs::write(dir.join("other.toml"), "").unwrap();
+        assert!(!same_profile(&path, &dir.join("other.toml")));
+        assert!(!same_profile(&path, &dir.join("missing.toml")));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
